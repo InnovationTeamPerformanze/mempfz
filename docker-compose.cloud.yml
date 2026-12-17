@@ -1,0 +1,45 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: mempfz-cloud-postgres
+    environment:
+      POSTGRES_USER: mempfz
+      POSTGRES_PASSWORD: mempfz_dev
+      POSTGRES_DB: mempfz_cloud
+    ports:
+      - "127.0.0.1:5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mempfz -d mempfz_cloud"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - mempfz-cloud-pg:/var/lib/postgresql/data
+
+  cloud:
+    build:
+      context: .
+      dockerfile: docker/cloud/Dockerfile
+    container_name: mempfz-cloud
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      MEMPFZ_DATABASE_URL: postgres://mempfz:mempfz_dev@postgres:5432/mempfz_cloud?sslmode=disable
+      MEMPFZ_JWT_SECRET: mempfz-dev-jwt-secret-for-local-smoke-1234
+      MEMPFZ_CLOUD_INSECURE_NO_AUTH: "1"
+      MEMPFZ_CLOUD_ALLOWED_PROJECTS: smoke-project
+      MEMPFZ_CLOUD_HOST: 0.0.0.0
+      MEMPFZ_PORT: "18080"
+      # MEMPFZ_CLOUD_TOKEN_PEPPER: replace-with-dedicated-managed-token-pepper
+      # Required both to run `mempfz cloud bootstrap admin --issue-token`
+      # against this stack AND to make the resulting managed tokens actually
+      # authenticate against this running server. Must be a secret distinct
+      # from MEMPFZ_JWT_SECRET above. Left commented out here because this
+      # stack runs in MEMPFZ_CLOUD_INSECURE_NO_AUTH mode by default.
+    ports:
+      - "127.0.0.1:18080:18080"
+    command: ["cloud", "serve"]
+
+volumes:
+  mempfz-cloud-pg:

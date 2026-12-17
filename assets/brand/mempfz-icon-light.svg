@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="MemPFZ icon">
+  <rect x="24" y="24" width="464" height="464" rx="104" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="12"/>
+  <path d="M128 368V152h52l76 112 76-112h52v216h-48V232l-66 96h-28l-66-96v136h-48z" fill="#0F172A"/>
+  <circle cx="256" cy="124" r="22" fill="#0284C7"/>
+  <circle cx="154" cy="124" r="14" fill="#4F46E5"/>
+  <circle cx="358" cy="124" r="14" fill="#4F46E5"/>
+  <path d="M168 124h66M278 124h66" stroke="#4F46E5" stroke-width="8" stroke-linecap="round"/>
+</svg>

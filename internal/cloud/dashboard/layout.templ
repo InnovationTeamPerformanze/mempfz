@@ -1,0 +1,80 @@
+package dashboard
+
+// BrandMark renders the MemPFZ logo mark as inline SVG (offline-safe, no requests).
+templ BrandMark(size string) {
+	<svg class="brand-mark" viewBox="0 0 512 512" width={ size } height={ size } role="img" aria-label="MemPFZ" focusable="false">
+		<rect x="24" y="24" width="464" height="464" rx="104" fill="#0F172A" stroke="#263352" stroke-width="12"></rect>
+		<path d="M128 368V152h52l76 112 76-112h52v216h-48V232l-66 96h-28l-66-96v136h-48z" fill="#F8FAFC"></path>
+		<circle cx="256" cy="124" r="22" fill="#38BDF8"></circle>
+		<circle cx="154" cy="124" r="14" fill="#818CF8"></circle>
+		<circle cx="358" cy="124" r="14" fill="#818CF8"></circle>
+		<path d="M168 124h66M278 124h66" stroke="#818CF8" stroke-width="8" stroke-linecap="round"></path>
+	</svg>
+}
+
+// Layout wraps page content in the base HTML shell: sidebar (brand + nav + session),
+// status ribbon, content area and footer.
+// activeTab should be one of: "dashboard", "browser", "projects", "contributors", "admin".
+// username comes from Principal.DisplayName() at the call site (no context reads).
+// version is the optional, display-ready build identifier rendered verbatim
+// (e.g. "v1.20.3" for a semver build, "dev" for an un-versioned local build).
+// Empty version displays "version unknown", as on the login page.
+templ Layout(title string, username string, activeTab string, isAdmin bool, version string, content templ.Component) {
+	<!DOCTYPE html>
+	<html lang="es" data-theme="dark">
+		<head>
+			<meta charset="utf-8"/>
+			<meta name="viewport" content="width=device-width, initial-scale=1"/>
+			<meta name="theme-color" content="#070b16"/>
+			<title>{ title } — MemPFZ Cloud</title>
+			<link rel="icon" type="image/svg+xml" href="/dashboard/static/favicon.svg"/>
+			<link rel="stylesheet" href="/dashboard/static/pico.min.css"/>
+			<link rel="stylesheet" href="/dashboard/static/styles.css"/>
+			<script src="/dashboard/static/htmx.min.js"></script>
+		</head>
+		<body class="shell-body">
+			<a class="skip-link" href="#contenido">Saltar al contenido</a>
+			<div class="shell-backdrop">
+				<div class="app-shell">
+					<aside class="shell-sidebar">
+						<header class="shell-header">
+							<div class="brand-stack">
+								<a href="/dashboard/" class="brand">
+									@BrandMark("40")
+									<span class="brand-text">
+										<span class="brand-name">MemPFZ <em>Cloud</em></span>
+										<span class="brand-subtitle">Memoria compartida por proyecto.</span>
+									</span>
+								</a>
+							</div>
+						</header>
+						<nav class="shell-nav" aria-label="Navegación principal">
+							@NavTabs(activeTab, isAdmin)
+						</nav>
+						<div class="user-info">
+							<span class="user-avatar" aria-hidden="true">{ userInitial(username) }</span>
+							<span class="user-name" title={ username }>{ username }</span>
+							<form method="post" action="/dashboard/logout" class="logout-form">
+								<button type="submit" class="user-link logout-link">
+									Logout
+								</button>
+							</form>
+						</div>
+					</aside>
+					<div class="shell-content">
+						<div class="status-ribbon">
+							<span class="status-pill">CLOUD ACTIVE</span>
+							<span class="status-copy">índice de memoria compartida · réplica local-first · controles de organización</span>
+						</div>
+						<main class="shell-main" id="contenido">
+							@content
+						</main>
+						<footer class="shell-footer">
+							<small>MEMPFZ CLOUD / MEMORIA COMPARTIDA POR PROYECTO / SYNC LISTO{ versionMarker(version) }</small>
+						</footer>
+					</div>
+				</div>
+			</div>
+		</body>
+	</html>
+}

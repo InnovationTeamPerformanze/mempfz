@@ -1,0 +1,10 @@
+{
+  "id": "mempfz-brain",
+  "name": "MemPFZ Brain",
+  "version": "1.0.0",
+  "minAppVersion": "1.4.0",
+  "description": "Sync your MemPFZ persistent memory into your Obsidian vault as interconnected markdown notes.",
+  "author": "MemPFZ Programming",
+  "authorUrl": "https://github.com/InnovationTeamPerformanze/mempfz",
+  "isDesktopOnly": false
+}

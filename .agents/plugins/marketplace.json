@@ -1,0 +1,19 @@
+{
+  "name": "mempfz",
+  "interface": {
+    "displayName": "MemPFZ Persistent Memory"
+  },
+  "plugins": [
+    {
+      "name": "mempfz",
+      "source": {
+        "source": "local",
+        "path": "./plugin/codex"
+      },
+      "policy": {
+        "installation": "INSTALLED_BY_DEFAULT"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

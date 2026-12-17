@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 160" width="640" height="160" role="img" aria-label="MemPFZ logo">
+  <rect x="8" y="8" width="144" height="144" rx="32" fill="#0F172A"/>
+  <path d="M36 116V52h18l26 38 26-38h18v64h-16V76l-22 32h-12L52 76v40H36z" fill="#F8FAFC"/>
+  <circle cx="80" cy="38" r="7" fill="#38BDF8"/>
+  <circle cx="48" cy="38" r="5" fill="#818CF8"/>
+  <circle cx="112" cy="38" r="5" fill="#818CF8"/>
+  <text x="180" y="92" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="56" font-weight="700" fill="#F8FAFC" letter-spacing="-1">MemPFZ</text>
+  <text x="182" y="124" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" fill="#94A3B8">Shared Project Memory</text>
+</svg>
