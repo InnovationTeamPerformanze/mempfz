@@ -1,0 +1,31 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - mempfz-cloud-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mempfz -d mempfz_cloud"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  cloud:
+    image: ${MEMPFZ_IMAGE:-ghcr.io/InnovationTeamPerformanze/mempfz:v2.0.0}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    ports:
+      - "18080:18080"
+
+volumes:
+  mempfz-cloud-pg:

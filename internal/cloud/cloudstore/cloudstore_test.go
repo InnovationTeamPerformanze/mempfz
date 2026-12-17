@@ -1,0 +1,1860 @@
+package cloudstore
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/InnovationTeamPerformanze/mempfz/internal/cloud"
+	"github.com/InnovationTeamPerformanze/mempfz/internal/cloud/chunkcodec"
+	"github.com/InnovationTeamPerformanze/mempfz/internal/store"
+	mempfzsync "github.com/InnovationTeamPerformanze/mempfz/internal/sync"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+func TestNewRequiresDSN(t *testing.T) {
+	_, err := New(cloud.Config{})
+	if err == nil {
+		t.Fatal("expected error when DSN is empty")
+	}
+}
+
+func TestSummarizeChunkCountsEntities(t *testing.T) {
+	counts := summarizeChunk([]byte(`{"sessions":[{"id":"s1"}],"observations":[{"id":1},{"id":2}],"prompts":[{"id":3}]}`))
+	if counts.sessions != 1 || counts.observations != 2 || counts.prompts != 1 {
+		t.Fatalf("unexpected counts: %+v", counts)
+	}
+
+	empty := summarizeChunk([]byte(`{`))
+	if empty.sessions != 0 || empty.observations != 0 || empty.prompts != 0 {
+		t.Fatalf("invalid json must return zero counts, got %+v", empty)
+	}
+}
+
+func TestChunkIDFromPayloadStable(t *testing.T) {
+	payload := []byte(`{"sessions":[{"id":"s1"}],"observations":[],"prompts":[]}`)
+	if got := chunkIDFromPayload(payload); got == "" || len(got) != 8 {
+		t.Fatalf("expected 8-char chunk id, got %q", got)
+	}
+}
+
+func TestMigrateAcceptsModernCloudChunksWithoutLegacyColumns(t *testing.T) {
+	dsn := os.Getenv("CLOUDSTORE_TEST_DSN")
+	if dsn == "" {
+		t.Skip("CLOUDSTORE_TEST_DSN not set — skipping integration test (requires Postgres)")
+	}
+	if !strings.HasPrefix(dsn, "postgres://") && !strings.HasPrefix(dsn, "postgresql://") {
+		t.Skip("test requires URL-style CLOUDSTORE_TEST_DSN so a per-test search_path can be attached")
+	}
+
+	schema := fmt.Sprintf("cloudstore_modern_%d", time.Now().UnixNano())
+	// Registered first so this observes the schema after all fixture cleanups.
+	t.Cleanup(func() {
+		observer, err := sql.Open("pgx", dsn)
+		if err != nil {
+			t.Error("open fixture cleanup observer failed")
+			return
+		}
+		defer func() {
+			if err := observer.Close(); err != nil {
+				t.Error("close fixture cleanup observer failed")
+			}
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var exists bool
+		if err := observer.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)`, schema).Scan(&exists); err != nil {
+			t.Error("query fixture schema cleanup failed")
+			return
+		}
+		if exists {
+			t.Error("migration fixture schema remains after cleanup")
+			return
+		}
+		t.Log("migration fixture schema removed")
+	})
+	adminDB, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatalf("open admin db: %v", err)
+	}
+	// Cleanups run in reverse registration order: drop the schema before closing.
+	t.Cleanup(func() {
+		if err := adminDB.Close(); err != nil {
+			t.Error("close migration fixture admin database failed")
+		}
+	})
+	if _, err := adminDB.ExecContext(context.Background(), `CREATE SCHEMA `+schema); err != nil {
+		t.Fatalf("create schema: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := adminDB.ExecContext(ctx, `DROP SCHEMA IF EXISTS `+schema+` CASCADE`); err != nil {
+			// Driver errors may include connection details; keep diagnostics bounded.
+			t.Error("drop migration fixture schema failed")
+		}
+	})
+	if os.Getenv("MEMPFZ_TEST_MIGRATION_FIXTURE_FAILURE") == "1" {
+		t.Fatal("intentional failure after migration fixture creation")
+	}
+
+	testDSN := dsn + "?search_path=" + schema
+	if strings.Contains(dsn, "?") {
+		testDSN = dsn + "&search_path=" + schema
+	}
+	db, err := sql.Open("pgx", testDSN)
+	if err != nil {
+		t.Fatalf("open schema db: %v", err)
+	}
+	if _, err := db.ExecContext(context.Background(), `CREATE TABLE cloud_chunks (
+		project_name TEXT NOT NULL DEFAULT 'default',
+		chunk_id TEXT NOT NULL,
+		created_by TEXT NOT NULL,
+		client_created_at TIMESTAMPTZ,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		payload JSONB NOT NULL,
+		sessions_count INTEGER NOT NULL DEFAULT 0,
+		observations_count INTEGER NOT NULL DEFAULT 0,
+		prompts_count INTEGER NOT NULL DEFAULT 0
+	)`); err != nil {
+		db.Close()
+		t.Fatalf("create modern cloud_chunks: %v", err)
+	}
+	db.Close()
+
+	cs, err := New(cloud.Config{DSN: testDSN})
+	if err != nil {
+		t.Fatalf("New should migrate modern cloud_chunks without imported_at/sessions/memories/prompts: %v", err)
+	}
+	cs.Close()
+}
+
+func migrationFixtureCleanupDiagnostic(output string) string {
+	for _, diagnostic := range []string{
+		"open fixture cleanup observer failed",
+		"close fixture cleanup observer failed",
+		"query fixture schema cleanup failed",
+		"migration fixture schema remains after cleanup",
+		"close migration fixture admin database failed",
+		"drop migration fixture schema failed",
+	} {
+		if strings.Contains(output, diagnostic) {
+			return diagnostic
+		}
+	}
+	return ""
+}
+
+func TestMigrationFixtureCleanupDiagnostics(t *testing.T) {
+	const removed = "migration fixture schema removed\n"
+	const intentional = "intentional failure after migration fixture creation\n"
+	for _, diagnostic := range []string{
+		"open fixture cleanup observer failed",
+		"close fixture cleanup observer failed",
+		"query fixture schema cleanup failed",
+		"migration fixture schema remains after cleanup",
+		"close migration fixture admin database failed",
+		"drop migration fixture schema failed",
+	} {
+		t.Run(diagnostic, func(t *testing.T) {
+			output := intentional + diagnostic + "\n" + removed
+			if got := migrationFixtureCleanupDiagnostic(output); got != diagnostic {
+				t.Errorf("cleanup diagnostic = %q, want %q", got, diagnostic)
+			}
+		})
+	}
+	for _, output := range []string{removed, intentional + removed} {
+		if got := migrationFixtureCleanupDiagnostic(output); got != "" {
+			t.Errorf("healthy cleanup reported diagnostic %q", got)
+		}
+	}
+}
+
+func TestMigrationFixtureCleanup(t *testing.T) {
+	dsn := os.Getenv("CLOUDSTORE_TEST_DSN")
+	if !strings.HasPrefix(dsn, "postgres://") && !strings.HasPrefix(dsn, "postgresql://") {
+		t.Skip("requires URL-style CLOUDSTORE_TEST_DSN and disposable PostgreSQL")
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []struct {
+		name     string
+		fail     string
+		wantExit int
+	}{
+		{name: "success", fail: "0", wantExit: 0},
+		{name: "failure_after_creation", fail: "1", wantExit: 1},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, executable, "-test.run=^TestMigrateAcceptsModernCloudChunksWithoutLegacyColumns$", "-test.v", "-test.timeout=20s")
+			cmd.Env = append(os.Environ(), "MEMPFZ_TEST_MIGRATION_FIXTURE_FAILURE="+scenario.fail)
+			output, err := cmd.CombinedOutput()
+			exitCode := 0
+			if err != nil {
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) {
+					t.Fatalf("run migration fixture subprocess: %v", err)
+				}
+				exitCode = exitErr.ExitCode()
+			}
+			if exitCode != scenario.wantExit {
+				t.Errorf("exit code = %d, want %d", exitCode, scenario.wantExit)
+			}
+			if diagnostic := migrationFixtureCleanupDiagnostic(string(output)); diagnostic != "" {
+				t.Errorf("subprocess reported cleanup error: %s", diagnostic)
+			}
+			if !strings.Contains(string(output), "migration fixture schema removed") {
+				t.Error("subprocess did not confirm schema removal")
+			}
+			if strings.Contains(string(output), "intentional failure after migration fixture creation") != (scenario.fail == "1") {
+				t.Error("subprocess did not reach the expected success/failure path")
+			}
+			if t.Failed() {
+				t.Logf("migration fixture subprocess output:\n%s", output)
+			}
+		})
+	}
+}
+
+func TestMaterializedMutationBatchChunkIncludesObservationAlongsidePromptAndSession(t *testing.T) {
+	obsPayload := json.RawMessage(`{
+		"sync_id":"obs-04081be99000bdf5",
+		"session_id":"sess-newer",
+		"type":"decision",
+		"title":"newer observation",
+		"content":"must be present in cloud_chunks",
+		"project":"sias-app",
+		"scope":"project",
+		"created_at":"2026-05-04T01:49:52Z"
+	}`)
+	promptPayload := json.RawMessage(`{"sync_id":"prompt-newer","session_id":"sess-newer","content":"newer prompt","project":"sias-app","created_at":"2026-05-04T01:50:00Z"}`)
+	sessionPayload := json.RawMessage(`{"id":"sess-newer","project":"sias-app","directory":"/work/sias-app","started_at":"2026-05-04T01:45:00Z"}`)
+
+	payload, counts, err := materializedMutationBatchChunk([]MutationEntry{
+		{Project: "sias-app", Entity: store.SyncEntitySession, EntityKey: "sess-newer", Op: store.SyncOpUpsert, Payload: sessionPayload},
+		{Project: "sias-app", Entity: store.SyncEntityPrompt, EntityKey: "prompt-newer", Op: store.SyncOpUpsert, Payload: promptPayload},
+		{Project: "sias-app", Entity: store.SyncEntityObservation, EntityKey: "obs-04081be99000bdf5", Op: store.SyncOpUpsert, Payload: obsPayload},
+	})
+	if err != nil {
+		t.Fatalf("materializedMutationBatchChunk: %v", err)
+	}
+	if counts.sessions != 1 || counts.prompts != 1 || counts.observations != 1 {
+		t.Fatalf("expected one session, prompt, and observation in chunk counts, got %+v", counts)
+	}
+
+	var chunk mempfzsync.ChunkData
+	if err := json.Unmarshal(payload, &chunk); err != nil {
+		t.Fatalf("decode materialized chunk: %v", err)
+	}
+	if len(chunk.Prompts) != 1 || len(chunk.Sessions) != 1 {
+		t.Fatalf("expected prompt/session materialized, got sessions=%d prompts=%d", len(chunk.Sessions), len(chunk.Prompts))
+	}
+	if len(chunk.Observations) != 1 {
+		t.Fatalf("expected newer observation mutation to be materialized into payload.observations, got %d", len(chunk.Observations))
+	}
+	if chunk.Observations[0].SyncID != "obs-04081be99000bdf5" {
+		t.Fatalf("expected missing observation sync_id to be present, got %q", chunk.Observations[0].SyncID)
+	}
+	if len(chunk.Mutations) != 3 {
+		t.Fatalf("expected mutation journal payloads retained for replay, got %d", len(chunk.Mutations))
+	}
+}
+
+func TestMaterializedMutationBatchChunkCarriesRelationMutationWithoutTypedRows(t *testing.T) {
+	relationPayload := json.RawMessage(`{
+		"sync_id":"rel-04081be99000bdf5",
+		"source_id":"obs-a",
+		"target_id":"obs-b",
+		"relation":"conflicts_with",
+		"judgment_status":"judged",
+		"marked_by_actor":"agent-a",
+		"marked_by_kind":"agent",
+		"marked_by_model":"model-a",
+		"project":"sias-app",
+		"created_at":"2026-05-04T01:49:52Z",
+		"updated_at":"2026-05-04T01:50:00Z"
+	}`)
+
+	payload, counts, err := materializedMutationBatchChunk([]MutationEntry{
+		{Project: "sias-app", Entity: store.SyncEntityRelation, EntityKey: "rel-04081be99000bdf5", Op: store.SyncOpUpsert, Payload: relationPayload},
+	})
+	if err != nil {
+		t.Fatalf("materializedMutationBatchChunk: %v", err)
+	}
+	if counts.sessions != 0 || counts.observations != 0 || counts.prompts != 0 {
+		t.Fatalf("relation-only mutation chunk must not increment typed counts, got %+v", counts)
+	}
+
+	var chunk mempfzsync.ChunkData
+	if err := json.Unmarshal(payload, &chunk); err != nil {
+		t.Fatalf("decode materialized chunk: %v", err)
+	}
+	if len(chunk.Sessions) != 0 || len(chunk.Observations) != 0 || len(chunk.Prompts) != 0 {
+		t.Fatalf("relation-only mutation must not create typed rows, got sessions=%d observations=%d prompts=%d", len(chunk.Sessions), len(chunk.Observations), len(chunk.Prompts))
+	}
+	if len(chunk.Mutations) != 1 {
+		t.Fatalf("expected relation mutation retained for replay, got %d", len(chunk.Mutations))
+	}
+	mutation := chunk.Mutations[0]
+	if mutation.Entity != store.SyncEntityRelation || mutation.EntityKey != "rel-04081be99000bdf5" || mutation.Project != "sias-app" {
+		t.Fatalf("expected canonical relation mutation, got %+v", mutation)
+	}
+}
+
+func TestMaterializedMutationBatchChunksKeepProjectsSeparate(t *testing.T) {
+	chunks, err := materializedMutationBatchChunks([]MutationEntry{
+		{Project: "proj-a", Entity: store.SyncEntityPrompt, EntityKey: "prompt-a", Op: store.SyncOpUpsert, Payload: json.RawMessage(`{"sync_id":"prompt-a","session_id":"sess-a","content":"a"}`)},
+		{Project: "proj-b", Entity: store.SyncEntityObservation, EntityKey: "obs-b", Op: store.SyncOpUpsert, Payload: json.RawMessage(`{"sync_id":"obs-b","session_id":"sess-b","type":"decision","title":"b","content":"b","scope":"project"}`)},
+	})
+	if err != nil {
+		t.Fatalf("materializedMutationBatchChunks: %v", err)
+	}
+	if len(chunks) != 2 {
+		t.Fatalf("expected one materialized chunk per project, got %d", len(chunks))
+	}
+	if chunks[0].project != "proj-a" || chunks[1].project != "proj-b" {
+		t.Fatalf("expected project order preserved, got %q then %q", chunks[0].project, chunks[1].project)
+	}
+}
+
+// Direct uploads deliberately retain payload IDs; this parity covers only
+// canonically valid inputs and does not broaden direct-upload normalization.
+func TestMutationOnlyChunkAndMutationPushMaterializeEquivalentEntries(t *testing.T) {
+	project := "proj-mutation-parity"
+	projectValue := project
+	marshal := func(value any) json.RawMessage {
+		t.Helper()
+		payload, err := json.Marshal(value)
+		if err != nil {
+			t.Fatalf("marshal mutation payload: %v", err)
+		}
+		return payload
+	}
+	batch := []MutationEntry{
+		{Project: project, Entity: store.SyncEntitySession, EntityKey: "sess-1", Op: store.SyncOpUpsert, Payload: marshal(store.Session{ID: "sess-1", Project: project, Directory: "/work/parity", StartedAt: "2026-05-04T09:00:00Z"})},
+		{Project: project, Entity: store.SyncEntityObservation, EntityKey: "obs-1", Op: store.SyncOpUpsert, Payload: marshal(store.Observation{SyncID: "obs-1", SessionID: "sess-1", Project: &projectValue, Type: "decision", Title: "Parity", Content: "same materialization", Scope: "project", CreatedAt: "2026-05-04T09:01:00Z"})},
+		{Project: project, Entity: store.SyncEntityPrompt, EntityKey: "prompt-1", Op: store.SyncOpUpsert, Payload: marshal(store.Prompt{SyncID: "prompt-1", SessionID: "sess-1", Project: project, Content: "parity prompt", CreatedAt: "2026-05-04T09:02:00Z"})},
+	}
+	directChunk := mempfzsync.ChunkData{Mutations: make([]store.SyncMutation, 0, len(batch))}
+	for _, entry := range batch {
+		directChunk.Mutations = append(directChunk.Mutations, store.SyncMutation{Project: entry.Project, Entity: entry.Entity, EntityKey: entry.EntityKey, Op: entry.Op, Payload: string(entry.Payload)})
+	}
+	direct, err := materializedChunkMutations(project, directChunk)
+	if err != nil {
+		t.Fatalf("materializedChunkMutations direct: %v", err)
+	}
+
+	payload, _, err := materializedMutationBatchChunk(batch)
+	if err != nil {
+		t.Fatalf("materializedMutationBatchChunk: %v", err)
+	}
+	pushed, err := materializedChunkMutations(project, parseMustChunk(t, payload))
+	if err != nil {
+		t.Fatalf("materializedChunkMutations mutation push: %v", err)
+	}
+	if len(direct) != len(pushed) {
+		t.Fatalf("expected %d parity entries, got %d", len(direct), len(pushed))
+	}
+	for i := range direct {
+		if direct[i].Project != pushed[i].Project || direct[i].Entity != pushed[i].Entity || direct[i].EntityKey != pushed[i].EntityKey || direct[i].Op != pushed[i].Op || string(normalizeJSON(direct[i].Payload)) != string(normalizeJSON(pushed[i].Payload)) {
+			t.Fatalf("entry %d differs between direct upload and mutation push\ndirect=%+v\npushed=%+v", i, direct[i], pushed[i])
+		}
+	}
+}
+
+func TestMaterializedChunkMutationsSkipsUnsupportedTypedOperations(t *testing.T) {
+	entries, err := materializedChunkMutations("proj-unsupported-op", mempfzsync.ChunkData{Mutations: []store.SyncMutation{
+		{Entity: store.SyncEntitySession, EntityKey: "sess-1", Op: "replace", Payload: `{"id":"sess-1"}`},
+		{Entity: store.SyncEntityObservation, EntityKey: "obs-1", Op: "patch", Payload: `{"sync_id":"obs-1"}`},
+		{Entity: store.SyncEntityPrompt, EntityKey: "prompt-1", Op: "merge", Payload: `{"sync_id":"prompt-1"}`},
+		{Entity: store.SyncEntityRelation, EntityKey: "rel-1", Op: "replace", Payload: `{"sync_id":"rel-1","source_id":"obs-a","target_id":"obs-b","relation":"related","judgment_status":"judged","marked_by_actor":"agent-a","marked_by_kind":"agent"}`},
+	}})
+	if err != nil {
+		t.Fatalf("materializedChunkMutations: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Entity != store.SyncEntityRelation || entries[0].Op != "replace" {
+		t.Fatalf("expected only unchanged relation materialization, got %+v", entries)
+	}
+}
+
+func TestMaterializedChunkMutationsRejectsInvalidTypedUpserts(t *testing.T) {
+	tests := []struct{ name, entity, payload string }{
+		{"session/malformed", store.SyncEntitySession, `{`},
+		{"observation/malformed", store.SyncEntityObservation, `{`},
+		{"prompt/malformed", store.SyncEntityPrompt, `{`},
+		{"null", store.SyncEntitySession, `null`},
+		{"session/mismatch", store.SyncEntitySession, `{"id":"payload-id"}`},
+		{"observation/mismatch", store.SyncEntityObservation, `{"sync_id":"payload-id"}`},
+		{"prompt/mismatch", store.SyncEntityPrompt, `{"sync_id":"payload-id"}`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := materializeChunkMutation("project", store.SyncMutation{Entity: test.entity, EntityKey: "entity-key", Op: store.SyncOpUpsert, Payload: test.payload})
+			if err == nil {
+				t.Fatalf("expected invalid %s upsert to fail", test.entity)
+			}
+		})
+	}
+}
+
+func TestMutationEntrySignatureMatchesCanonicalChunkMutation(t *testing.T) {
+	entry := MutationEntry{
+		Project:   "proj-signature",
+		Entity:    store.SyncEntityObservation,
+		EntityKey: "obs-signature",
+		Op:        store.SyncOpUpsert,
+		Payload:   json.RawMessage(`{"sync_id":"obs-signature","session_id":"sess-signature","type":"decision","title":"Signature","content":"canonical","scope":"project"}`),
+	}
+	entrySig, err := mutationEntrySignature(entry)
+	if err != nil {
+		t.Fatalf("mutationEntrySignature: %v", err)
+	}
+	payload, _, err := materializedMutationBatchChunk([]MutationEntry{entry})
+	if err != nil {
+		t.Fatalf("materializedMutationBatchChunk: %v", err)
+	}
+	var chunk mempfzsync.ChunkData
+	if err := json.Unmarshal(payload, &chunk); err != nil {
+		t.Fatalf("decode materialized chunk: %v", err)
+	}
+	if len(chunk.Mutations) != 1 {
+		t.Fatalf("expected one materialized mutation, got %d", len(chunk.Mutations))
+	}
+	chunkSig, err := syncMutationSignature(chunk.Mutations[0])
+	if err != nil {
+		t.Fatalf("syncMutationSignature: %v", err)
+	}
+	if entrySig != chunkSig {
+		t.Fatalf("expected entry signature to match canonical chunk mutation\nentry=%q\nchunk=%q", entrySig, chunkSig)
+	}
+}
+
+func TestMutationEntrySignatureMatchesLegacyRoundTrip(t *testing.T) {
+	tests := []struct {
+		name, entity, key, op, payload string
+		valid                          bool
+	}{
+		{"opaque session upsert", " session ", " scheduled session ", " upsert ", `{"id":" scheduled session ","directory":" /fixture ","project":"old"}`, true},
+		{"opaque session delete", "session", " session ", "delete", `{"id":" session ","directory":"/old","deleted_at":" 2026-05-04 "}`, true},
+		{"legacy non-UTF-8 key", "session", " session-\xff\xfe ", "upsert", "{\"id\":\" session-\xff\xfe \",\"directory\":\"/fixture\"}", true},
+		{"distinct opaque keys", "session", "session", "upsert", `{"id":" session ","directory":"/fixture"}`, false},
+		{"derived observation key", "observation", "", "upsert", `{"sync_id":" obs ","session_id":" session ","type":"decision","title":" title ","content":" content ","scope":"project","review_after":{"z":0,"a":1}}`, true},
+		{"encoded prompt", " prompt ", " prompt ", " upsert ", `"{\"sync_id\":\"prompt\",\"session_id\":\"session\",\"content\":\" content \"}"`, true},
+		{"prompt delete", "prompt", " prompt ", "delete", `{"sync_id":"prompt","hard_delete":true}`, true},
+		{"relation upsert", "relation", " relation ", "upsert", `{"sync_id":"relation","source_id":"source","target_id":"target","relation":"supports","judgment_status":"judged","marked_by_actor":" agent ","marked_by_kind":" agent ","confidence":0.875}`, true},
+		{"invalid relation operation", "relation", "relation", "delete", `{"sync_id":"relation"}`, false},
+		{"malformed payload", "prompt", "prompt", "upsert", `{"sync_id":`, false},
+		{"absent payload", "prompt", "prompt", "upsert", "", false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			const project = "source-project"
+			entry := MutationEntry{Project: " " + project + "\t", Entity: test.entity, EntityKey: test.key, Op: test.op, Payload: json.RawMessage(test.payload)}
+			payload := test.payload
+			if payload == "" {
+				payload = "{}"
+			}
+			doc := mempfzsync.ChunkData{Mutations: []store.SyncMutation{{
+				Project: project, Entity: strings.TrimSpace(test.entity),
+				EntityKey: mutationEntityKey(test.entity, test.key),
+				Op:        strings.TrimSpace(test.op), Payload: payload,
+			}}}
+			raw, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			canonical, legacyErr := chunkcodec.CanonicalizeForProject(raw, project)
+			got, gotErr := mutationEntrySignature(entry)
+			if (legacyErr == nil) != test.valid || (gotErr == nil) != test.valid {
+				t.Fatalf("valid=%t, legacy error=%v, signature error=%v", test.valid, legacyErr, gotErr)
+			}
+			if !test.valid {
+				return
+			}
+			chunk, err := parseChunkData(canonical)
+			if err != nil || len(chunk.Mutations) != 1 {
+				t.Fatalf("expected a canonical mutation, got %d: %v", len(chunk.Mutations), err)
+			}
+			want, err := syncMutationSignature(chunk.Mutations[0])
+			if err != nil || want != got {
+				t.Fatalf("signature mismatch\ngot  %q\nwant %q\nerror: %v", got, want, err)
+			}
+		})
+	}
+}
+
+func TestSyncMutationSignaturePreservesCanonicalBytes(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+		want    string
+	}{
+		{"normalize keys", `{"b":3, "a":1, "b":2}`, `{"a":1,"b":2}`},
+		{"valid number outside float64", `{"z":1e500, "a":2}`, `{"z":1e500, "a":2}`},
+		{"invalid JSON", `{"z":`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := syncMutationSignature(store.SyncMutation{
+				Project:   " fixture ",
+				Entity:    " session ",
+				EntityKey: " padded ",
+				Op:        " upsert ",
+				Payload:   tc.payload,
+			})
+			if tc.want == "" {
+				if err == nil || err.Error() != "payload is not valid JSON" || got != "" {
+					t.Fatalf("signature = %q, %v, want invalid JSON", got, err)
+				}
+				return
+			}
+			want := strings.Join([]string{"fixture", "session", " padded ", "upsert", tc.want}, "\x00")
+			if err != nil || got != want {
+				t.Fatalf("signature = %q, %v, want %q", got, err, want)
+			}
+		})
+	}
+}
+
+func TestNormalizeJSONCanonicalizesEquivalentPayloads(t *testing.T) {
+	a := []byte(`{"a":1,"b":[2,3]}`)
+	b := []byte("{\n  \"b\": [2,3], \"a\":1\n}")
+	if string(normalizeJSON(a)) != string(normalizeJSON(b)) {
+		t.Fatalf("expected normalized payloads to match")
+	}
+}
+
+func TestErrorSentinels(t *testing.T) {
+	if !errors.Is(ErrChunkNotFound, ErrChunkNotFound) {
+		t.Fatalf("expected ErrChunkNotFound to be comparable")
+	}
+	if !errors.Is(ErrChunkConflict, ErrChunkConflict) {
+		t.Fatalf("expected ErrChunkConflict to be comparable")
+	}
+	if !errors.Is(ErrDashboardProjectInvalid, ErrDashboardProjectInvalid) {
+		t.Fatalf("expected ErrDashboardProjectInvalid to be comparable")
+	}
+	if !errors.Is(ErrDashboardProjectForbidden, ErrDashboardProjectForbidden) {
+		t.Fatalf("expected ErrDashboardProjectForbidden to be comparable")
+	}
+	if !errors.Is(ErrDashboardProjectNotFound, ErrDashboardProjectNotFound) {
+		t.Fatalf("expected ErrDashboardProjectNotFound to be comparable")
+	}
+}
+
+func TestDashboardScopedQueriesRejectInvalidOrOutOfScopeProjectBeforeDB(t *testing.T) {
+	cs := &CloudStore{dashboardAllowedScopes: map[string]struct{}{"proj-a": {}}}
+
+	tests := []struct {
+		name string
+		call func() error
+		want error
+	}{
+		{
+			name: "project detail rejects blank project",
+			call: func() error {
+				_, err := cs.ProjectDetail("   ")
+				return err
+			},
+			want: ErrDashboardProjectInvalid,
+		},
+		{
+			name: "project detail rejects out of scope project",
+			call: func() error {
+				_, err := cs.ProjectDetail("proj-b")
+				return err
+			},
+			want: ErrDashboardProjectForbidden,
+		},
+		{
+			name: "recent observations rejects out of scope project",
+			call: func() error {
+				_, err := cs.ListRecentObservations("proj-b", "", 10)
+				return err
+			},
+			want: ErrDashboardProjectForbidden,
+		},
+		{
+			name: "recent sessions rejects out of scope project",
+			call: func() error {
+				_, err := cs.ListRecentSessions("proj-b", "", 10)
+				return err
+			},
+			want: ErrDashboardProjectForbidden,
+		},
+		{
+			name: "recent prompts rejects out of scope project",
+			call: func() error {
+				_, err := cs.ListRecentPrompts("proj-b", "", 10)
+				return err
+			},
+			want: ErrDashboardProjectForbidden,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.call()
+			if !errors.Is(err, tt.want) {
+				t.Fatalf("expected error %v, got %v", tt.want, err)
+			}
+		})
+	}
+}
+
+func TestIsUniqueViolation(t *testing.T) {
+	if !isUniqueViolation(&pgconn.PgError{Code: "23505"}) {
+		t.Fatal("expected Postgres unique violation to be detected")
+	}
+	if isUniqueViolation(errors.New("boom")) {
+		t.Fatal("expected non-pg error to return false")
+	}
+}
+
+func TestCollectSessionIDsIncludesChunkSessionsAndMutationSessions(t *testing.T) {
+	sessionIDs := collectSessionIDsFromPayload([]byte(`{
+		"sessions":[{"id":"s-1"}],
+		"mutations":[
+			{"entity":"session","entity_key":"s-1","op":"upsert","payload":"{\"id\":\"s-1\",\"directory\":\"/tmp/s-1\"}"},
+			{"entity":"session","entity_key":"s-2","op":"upsert","payload":"{\"id\":\"s-2\",\"directory\":\"/tmp/s-2\"}"},
+			{"entity":"session","entity_key":"s-3","op":"upsert","payload":"\"{\\\"id\\\":\\\"s-3\\\",\\\"directory\\\":\\\"/tmp/s-3\\\"}\""},
+			{"entity":"session","entity_key":"s-4","op":"upsert","payload":"{\"directory\":\"/tmp/s-4\"}"},
+			{"entity":" session ","entity_key":" s-5 ","op":" ","payload":"{\"directory\":\"/tmp/s-5\"}"},
+			{"entity":"session","entity_key":"s-6","op":" upsert ","payload":"{\"directory\":\"/tmp/s-6\"}"},
+			{"entity":"session","entity_key":"ignored-delete","op":"delete","payload":"{\"id\":\"ignored-delete\"}"},
+			{"entity":"session","entity_key":"ignored-mismatch","op":"upsert","payload":"{\"id\":\"mismatched\",\"directory\":\"/tmp/mismatched\"}"},
+			{"entity":"observation","entity_key":"obs-1","op":"upsert","payload":"{\"session_id\":\"not-a-session\"}"}
+		]
+	}`))
+
+	if len(sessionIDs) != 6 {
+		t.Fatalf("expected typed and mutation session IDs to dedupe, got %d: %+v", len(sessionIDs), sessionIDs)
+	}
+	for _, sessionID := range []string{"s-1", "s-2", "s-3", "s-4", " s-5 ", "s-6"} {
+		if _, ok := sessionIDs[sessionID]; !ok {
+			t.Fatalf("expected session id %q from chunk session or mutation", sessionID)
+		}
+	}
+}
+
+func TestParseClientCreatedAt(t *testing.T) {
+	t.Run("empty is allowed", func(t *testing.T) {
+		got, err := parseClientCreatedAt("")
+		if err != nil {
+			t.Fatalf("expected nil error, got %v", err)
+		}
+		if got != nil {
+			t.Fatalf("expected nil timestamp for empty input, got %v", got)
+		}
+	})
+
+	t.Run("valid RFC3339", func(t *testing.T) {
+		got, err := parseClientCreatedAt("2026-04-01T12:30:00Z")
+		if err != nil {
+			t.Fatalf("expected valid parse, got %v", err)
+		}
+		if got == nil || got.Format(time.RFC3339) != "2026-04-01T12:30:00Z" {
+			t.Fatalf("unexpected timestamp parse result: %v", got)
+		}
+	})
+
+	t.Run("invalid format returns error", func(t *testing.T) {
+		if _, err := parseClientCreatedAt("not-a-time"); err == nil {
+			t.Fatal("expected parse error for invalid timestamp")
+		}
+	})
+}
+
+func TestReadManifestEmitsOwnershipModeVersion(t *testing.T) {
+	db, err := sql.Open(projectGrantBindingDriverName, "")
+	if err != nil {
+		t.Fatalf("open test database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	manifest, err := (&CloudStore{db: db}).ReadManifest(context.Background(), "proj-a")
+	if err != nil {
+		t.Fatalf("ReadManifest: %v", err)
+	}
+	if manifest.Version != 2 {
+		t.Fatalf("manifest version = %d, want 2", manifest.Version)
+	}
+}
+
+func TestSortManifestRowsByServerCreatedAtForReplay(t *testing.T) {
+	rows := []manifestRow{
+		{
+			chunkID:       "chunk-newer-client-time",
+			createdBy:     "dev-a",
+			manifestTime:  time.Date(2026, 4, 8, 10, 0, 0, 0, time.UTC),
+			serverCreated: time.Date(2026, 4, 10, 10, 0, 0, 0, time.UTC),
+		},
+		{
+			chunkID:       "chunk-older-client-time",
+			createdBy:     "dev-b",
+			manifestTime:  time.Date(2026, 4, 9, 10, 0, 0, 0, time.UTC),
+			serverCreated: time.Date(2026, 4, 10, 9, 0, 0, 0, time.UTC),
+		},
+	}
+
+	entries := toManifestEntries(rows)
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 entries, got %d", len(entries))
+	}
+	gotOrder := []string{entries[0].ID, entries[1].ID}
+	wantOrder := []string{"chunk-older-client-time", "chunk-newer-client-time"}
+	if !slices.Equal(gotOrder, wantOrder) {
+		t.Fatalf("expected server-created ordering %v, got %v", wantOrder, gotOrder)
+	}
+
+	if entries[0].CreatedAt != "2026-04-09T10:00:00Z" || entries[1].CreatedAt != "2026-04-08T10:00:00Z" {
+		t.Fatalf("expected manifest created_at to preserve metadata timestamps, got %+v", entries)
+	}
+}
+
+func TestSortManifestRowsBreaksServerTimeTiesByChunkID(t *testing.T) {
+	serverTimestamp := time.Date(2026, 4, 10, 10, 0, 0, 0, time.UTC)
+	rows := []manifestRow{
+		{chunkID: "b", createdBy: "dev", manifestTime: serverTimestamp, serverCreated: serverTimestamp},
+		{chunkID: "a", createdBy: "dev", manifestTime: serverTimestamp, serverCreated: serverTimestamp},
+	}
+	entries := toManifestEntries(rows)
+	gotOrder := []string{entries[0].ID, entries[1].ID}
+	wantOrder := []string{"a", "b"}
+	if !slices.Equal(gotOrder, wantOrder) {
+		t.Fatalf("expected deterministic chunk-id tie-break ordering %v, got %v", wantOrder, gotOrder)
+	}
+}
+
+func TestMaterializedChunkMutationsBuildsOrderedUpserts(t *testing.T) {
+	project := "proj-materialize"
+	chunk := parseMustChunk(t, []byte(`{
+		"sessions":[{"id":"s-1","project":"proj-materialize","directory":"/tmp/s-1","started_at":"2026-04-29T10:00:00Z"}],
+		"observations":[{"sync_id":"obs-1","session_id":"s-1","project":"proj-materialize","type":"decision","title":"Decision","content":"Content","scope":"project","created_at":"2026-04-29T10:01:00Z","updated_at":"2026-04-29T10:01:00Z"}],
+		"prompts":[{"sync_id":"prompt-1","session_id":"s-1","project":"proj-materialize","content":"Prompt","created_at":"2026-04-29T10:02:00Z"}]
+	}`))
+
+	entries, err := materializedChunkMutations(project, chunk)
+	if err != nil {
+		t.Fatalf("materializedChunkMutations: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 entries, got %d", len(entries))
+	}
+
+	want := []struct {
+		entity string
+		key    string
+	}{
+		{store.SyncEntitySession, "s-1"},
+		{store.SyncEntityObservation, "obs-1"},
+		{store.SyncEntityPrompt, "prompt-1"},
+	}
+	for i, entry := range entries {
+		if entry.Project != project || entry.Entity != want[i].entity || entry.EntityKey != want[i].key || entry.Op != store.SyncOpUpsert {
+			t.Fatalf("entry %d mismatch: %+v", i, entry)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(entry.Payload, &payload); err != nil {
+			t.Fatalf("entry %d payload is not object JSON: %v", i, err)
+		}
+		if payload["project"] != project {
+			t.Fatalf("entry %d payload project mismatch: %v", i, payload["project"])
+		}
+	}
+}
+
+func TestMaterializedChunkMutationsRejectsMissingSyncIDs(t *testing.T) {
+	tests := []struct {
+		name  string
+		chunk mempfzsync.ChunkData
+		want  string
+	}{
+		{
+			name:  "observation missing sync id",
+			chunk: mempfzsync.ChunkData{Observations: []store.Observation{{SessionID: "s-1"}}},
+			want:  "observations[0].sync_id is required",
+		},
+		{
+			name:  "prompt missing sync id",
+			chunk: mempfzsync.ChunkData{Prompts: []store.Prompt{{SessionID: "s-1"}}},
+			want:  "prompts[0].sync_id is required",
+		},
+		{
+			name:  "relation missing entity key",
+			chunk: mempfzsync.ChunkData{Mutations: []store.SyncMutation{{Entity: store.SyncEntityRelation}}},
+			want:  "mutations[0].entity_key is required",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := materializedChunkMutations("proj-a", tt.chunk)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("expected %q error, got %v", tt.want, err)
+			}
+		})
+	}
+}
+
+func TestMaterializedChunkMutationsCarriesRelationFromChunkMutations(t *testing.T) {
+	project := "proj-materialize-rel"
+	relationPayload := `{"sync_id":"rel-1","source_id":"obs-a","target_id":"obs-b","relation":"related","judgment_status":"judged","marked_by_actor":"agent-a","marked_by_kind":"agent","project":"proj-materialize-rel"}`
+	chunk := mempfzsync.ChunkData{
+		Observations: []store.Observation{{SyncID: "obs-a"}, {SyncID: "obs-b"}},
+		Mutations: []store.SyncMutation{
+			{Project: project, Entity: store.SyncEntityRelation, EntityKey: "rel-1", Op: store.SyncOpUpsert, Payload: relationPayload},
+			// A session/observation mutation that mirrors a typed row (as the push
+			// materializer emits) must NOT produce a duplicate cloud_mutations entry.
+			{Project: project, Entity: store.SyncEntityObservation, EntityKey: "obs-a", Op: store.SyncOpUpsert, Payload: `{"sync_id":"obs-a"}`},
+		},
+	}
+
+	entries, err := materializedChunkMutations(project, chunk)
+	if err != nil {
+		t.Fatalf("materializedChunkMutations: %v", err)
+	}
+
+	// 2 observation upserts (from typed rows) + 1 relation (from chunk.Mutations); the
+	// duplicate observation mutation must be skipped.
+	if len(entries) != 3 {
+		t.Fatalf("expected 2 observations + 1 relation, got %d: %+v", len(entries), entries)
+	}
+
+	var relation *MutationEntry
+	for i := range entries {
+		if entries[i].Entity == store.SyncEntityRelation {
+			if relation != nil {
+				t.Fatalf("expected exactly one relation entry, got a duplicate: %+v", entries)
+			}
+			relation = &entries[i]
+		}
+	}
+	if relation == nil {
+		t.Fatalf("expected relation entry materialized from chunk.Mutations, got %+v", entries)
+	}
+	if relation.EntityKey != "rel-1" || relation.Op != store.SyncOpUpsert || relation.Project != project {
+		t.Fatalf("unexpected relation entry: %+v", *relation)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(relation.Payload, &payload); err != nil {
+		t.Fatalf("relation payload is not object JSON: %v", err)
+	}
+	if payload["sync_id"] != "rel-1" {
+		t.Fatalf("relation payload not preserved: %+v", payload)
+	}
+}
+
+// #837: a prompt is hard-deleted locally, so it cannot ride in chunk.Prompts.
+// Its delete travels only as a chunk.Mutations entry and must still materialize.
+func TestMaterializedChunkMutationsCarriesPromptDeleteFromChunkMutations(t *testing.T) {
+	project := "proj-materialize-prompt-delete"
+	deletePayload := `{"sync_id":"prompt-1","session_id":"s-1","project":"proj-materialize-prompt-delete","deleted":true,"hard_delete":true,"deleted_at":"2026-04-29T10:05:00Z"}`
+	chunk := mempfzsync.ChunkData{
+		Sessions: []store.Session{{ID: "s-1", Project: project}},
+		Mutations: []store.SyncMutation{
+			{Project: project, Entity: store.SyncEntityPrompt, EntityKey: "prompt-1", Op: store.SyncOpDelete, Payload: deletePayload},
+		},
+	}
+
+	entries, err := materializedChunkMutations(project, chunk)
+	if err != nil {
+		t.Fatalf("materializedChunkMutations: %v", err)
+	}
+
+	if len(entries) != 2 {
+		t.Fatalf("expected session upsert + prompt delete, got %d: %+v", len(entries), entries)
+	}
+
+	var promptDelete *MutationEntry
+	for i := range entries {
+		if entries[i].Entity == store.SyncEntityPrompt {
+			promptDelete = &entries[i]
+		}
+	}
+	if promptDelete == nil {
+		t.Fatalf("expected prompt delete materialized from chunk.Mutations, got %+v", entries)
+	}
+	if promptDelete.EntityKey != "prompt-1" || promptDelete.Op != store.SyncOpDelete || promptDelete.Project != project {
+		t.Fatalf("unexpected prompt delete entry: %+v", *promptDelete)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(promptDelete.Payload, &payload); err != nil {
+		t.Fatalf("prompt delete payload is not object JSON: %v", err)
+	}
+	if payload["sync_id"] != "prompt-1" {
+		t.Fatalf("prompt delete payload not preserved: %+v", payload)
+	}
+}
+
+// #837: DeleteObservation(id, hardDelete=true) removes the row exactly like
+// DeletePrompt, so its delete can only travel as a chunk.Mutations entry too.
+func TestMaterializedChunkMutationsCarriesObservationHardDeleteFromChunkMutations(t *testing.T) {
+	project := "proj-materialize-obs-hard-delete"
+	deletePayload := `{"sync_id":"obs-1","session_id":"s-1","project":"proj-materialize-obs-hard-delete","deleted":true,"hard_delete":true,"deleted_at":"2026-04-29T10:05:00Z"}`
+	chunk := mempfzsync.ChunkData{
+		Sessions: []store.Session{{ID: "s-1", Project: project}},
+		Mutations: []store.SyncMutation{
+			{Project: project, Entity: store.SyncEntityObservation, EntityKey: "obs-1", Op: store.SyncOpDelete, Payload: deletePayload},
+		},
+	}
+
+	entries, err := materializedChunkMutations(project, chunk)
+	if err != nil {
+		t.Fatalf("materializedChunkMutations: %v", err)
+	}
+
+	if len(entries) != 2 {
+		t.Fatalf("expected session upsert + observation delete, got %d: %+v", len(entries), entries)
+	}
+	var observationDelete *MutationEntry
+	for i := range entries {
+		if entries[i].Entity == store.SyncEntityObservation {
+			observationDelete = &entries[i]
+		}
+	}
+	if observationDelete == nil {
+		t.Fatalf("expected observation delete materialized from chunk.Mutations, got %+v", entries)
+	}
+	if observationDelete.EntityKey != "obs-1" || observationDelete.Op != store.SyncOpDelete || observationDelete.Project != project {
+		t.Fatalf("unexpected observation delete entry: %+v", *observationDelete)
+	}
+}
+
+// A soft-deleted observation still rides in chunk.Observations (its row survives
+// with deleted_at set), so it materializes an upsert. The paired delete mutation
+// must materialize after it, otherwise replaying cloud_mutations resurrects it.
+func TestMaterializedChunkMutationsOrdersObservationSoftDeleteAfterTypedUpsert(t *testing.T) {
+	project := "proj-materialize-obs-soft-delete"
+	deletedAt := "2026-04-29T10:05:00Z"
+	chunk := mempfzsync.ChunkData{
+		Observations: []store.Observation{{SyncID: "obs-1", SessionID: "s-1", DeletedAt: &deletedAt}},
+		Mutations: []store.SyncMutation{
+			{Project: project, Entity: store.SyncEntityObservation, EntityKey: "obs-1", Op: store.SyncOpDelete, Payload: `{"sync_id":"obs-1","session_id":"s-1","deleted":true,"deleted_at":"2026-04-29T10:05:00Z"}`},
+		},
+	}
+
+	entries, err := materializedChunkMutations(project, chunk)
+	if err != nil {
+		t.Fatalf("materializedChunkMutations: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected typed upsert + delete, got %d: %+v", len(entries), entries)
+	}
+	if entries[0].Op != store.SyncOpUpsert || entries[1].Op != store.SyncOpDelete {
+		t.Fatalf("expected the delete to be materialized last, got %+v", entries)
+	}
+}
+
+// The skip that dropped prompt deletes exists to keep upserts from being
+// materialized twice — once from the typed collection and once from the
+// mirrored chunk.Mutations entry. That invariant must survive the fix.
+func TestMaterializedChunkMutationsMaterializesUpsertsExactlyOnce(t *testing.T) {
+	project := "proj-materialize-no-duplicates"
+	chunk := mempfzsync.ChunkData{
+		Sessions:     []store.Session{{ID: "s-1", Project: project}},
+		Observations: []store.Observation{{SyncID: "obs-1", SessionID: "s-1"}},
+		Prompts:      []store.Prompt{{SyncID: "prompt-1", SessionID: "s-1", Project: project}},
+		Mutations: []store.SyncMutation{
+			{Project: project, Entity: store.SyncEntitySession, EntityKey: "s-1", Op: store.SyncOpUpsert, Payload: `{"id":"s-1"}`},
+			{Project: project, Entity: store.SyncEntityObservation, EntityKey: "obs-1", Op: store.SyncOpUpsert, Payload: `{"sync_id":"obs-1"}`},
+			{Project: project, Entity: store.SyncEntityPrompt, EntityKey: "prompt-1", Op: store.SyncOpUpsert, Payload: `{"sync_id":"prompt-1"}`},
+		},
+	}
+
+	entries, err := materializedChunkMutations(project, chunk)
+	if err != nil {
+		t.Fatalf("materializedChunkMutations: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("expected exactly one entry per typed row, got %d: %+v", len(entries), entries)
+	}
+	seen := make(map[string]int, len(entries))
+	for _, entry := range entries {
+		if entry.Op != store.SyncOpUpsert {
+			t.Fatalf("expected only upserts, got %+v", entry)
+		}
+		seen[entry.Entity+"/"+entry.EntityKey]++
+	}
+	for key, count := range seen {
+		if count != 1 {
+			t.Fatalf("entry %s materialized %d times, want exactly 1", key, count)
+		}
+	}
+}
+
+func TestInsertMutationBatchFailureIdentifiesFailingEntryAndRollsBack(t *testing.T) {
+	resetPartialFailDriver(1) // succeed first INSERT, fail the second
+	db, err := sql.Open("cloudstore-partial-fail-driver", "dsn")
+	if err != nil {
+		t.Fatalf("open partial failure db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	cs := &CloudStore{db: db}
+
+	_, err = cs.InsertMutationBatch(context.Background(), []MutationEntry{
+		{Project: "proj-a", Entity: "custom", EntityKey: "first-entry", Op: "upsert", Payload: json.RawMessage(`{}`)},
+		{Project: "proj-a", Entity: "failing-entity", EntityKey: "failing-key", Op: "upsert", Payload: json.RawMessage(`{}`)},
+	})
+	if err == nil {
+		t.Fatal("expected the second entry to fail")
+	}
+	for _, want := range []string{
+		"batch_index=1",
+		`entity="failing-entity"`,
+		`entity_key="failing-key"`,
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("InsertMutationBatch error = %q, want %q", err, want)
+		}
+	}
+	if tx := partialFailDriverSingleton.lastTx; tx == nil || !tx.rolledBack || tx.committed {
+		t.Fatalf("expected rollback without commit after second-entry failure, got %+v", tx)
+	}
+
+	cause := errors.New("raw-cause-secret-must-not-appear")
+	entryErr := &MutationBatchEntryError{BatchIndex: 1, Entity: "failing-entity", EntityKey: "failing-key", Err: cause}
+	if strings.Contains(entryErr.Error(), cause.Error()) {
+		t.Fatalf("public mutation batch error exposes wrapped cause: %q", entryErr)
+	}
+	if !errors.Is(entryErr, cause) {
+		t.Fatal("expected wrapped cause to remain discoverable with errors.Is")
+	}
+}
+
+type replayIndexDriver struct {
+	indexErr error
+	inserts  int
+}
+
+type replayIndexConn struct{ state *replayIndexDriver }
+type replayIndexRows struct {
+	payload []byte
+	done    bool
+}
+
+func (d *replayIndexDriver) Open(string) (driver.Conn, error) { return &replayIndexConn{state: d}, nil }
+func (d *replayIndexDriver) Connect(context.Context) (driver.Conn, error) {
+	return d.Open("")
+}
+func (d *replayIndexDriver) Driver() driver.Driver { return d }
+func (c *replayIndexConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("unexpected prepare")
+}
+func (c *replayIndexConn) Close() error { return nil }
+func (c *replayIndexConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("unexpected transaction")
+}
+func (c *replayIndexConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if !strings.Contains(query, "SELECT payload::text FROM cloud_chunks") {
+		return nil, fmt.Errorf("unexpected query: %s", query)
+	}
+	return &replayIndexRows{payload: []byte(`{"sessions":[{"id":"s-1"}]}`)}, nil
+}
+func (c *replayIndexConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if !strings.Contains(query, "INSERT INTO cloud_project_sessions") {
+		return nil, fmt.Errorf("unexpected exec: %s", query)
+	}
+	c.state.inserts++
+	if c.state.indexErr != nil {
+		return nil, c.state.indexErr
+	}
+	return driver.RowsAffected(0), nil
+}
+func (r *replayIndexRows) Columns() []string { return []string{"payload"} }
+func (r *replayIndexRows) Close() error      { return nil }
+func (r *replayIndexRows) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	dest[0] = r.payload
+	return nil
+}
+
+func TestWriteChunkReplayIndexFailure(t *testing.T) {
+	cause := errors.New("session index unavailable")
+	for _, tt := range []struct {
+		name     string
+		indexErr error
+	}{
+		{name: "index failure", indexErr: cause},
+		{name: "healthy replay"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			state := &replayIndexDriver{indexErr: tt.indexErr}
+			db := sql.OpenDB(state)
+			t.Cleanup(func() { _ = db.Close() })
+			payload := []byte(`{"sessions":[{"id":"s-1"}]}`)
+			err := (&CloudStore{db: db}).WriteChunk(context.Background(), "project", chunkIDFromPayload(payload), "tester", "", payload)
+			if !errors.Is(err, tt.indexErr) || (tt.indexErr != nil && !strings.Contains(err.Error(), `index session "s-1"`)) {
+				t.Fatalf("replay error = %v, want index error %v", err, tt.indexErr)
+			}
+			if state.inserts != 1 {
+				t.Fatalf("index insert count = %d, want 1", state.inserts)
+			}
+		})
+	}
+}
+
+func TestWriteChunkMaterializesRelationMutationIntoCloudMutations(t *testing.T) {
+	cs := openTestCloudStore(t)
+	project := "test-chunk-relation-" + strings.ReplaceAll(time.Now().UTC().Format("20060102150405.000000000"), ".", "-")
+	payload, err := chunkcodec.CanonicalizeForProject([]byte(`{
+		"observations":[
+			{"sync_id":"obs-a","session_id":"s-1","type":"decision","title":"A","content":"A","scope":"project","created_at":"2026-04-29T10:01:00Z","updated_at":"2026-04-29T10:01:00Z"},
+			{"sync_id":"obs-b","session_id":"s-1","type":"decision","title":"B","content":"B","scope":"project","created_at":"2026-04-29T10:01:00Z","updated_at":"2026-04-29T10:01:00Z"}
+		],
+		"mutations":[
+			{"entity":"relation","entity_key":"rel-1","op":"upsert","payload":"{\"sync_id\":\"rel-1\",\"source_id\":\"obs-a\",\"target_id\":\"obs-b\",\"relation\":\"related\",\"judgment_status\":\"judged\",\"marked_by_actor\":\"agent-a\",\"marked_by_kind\":\"agent\"}"}
+		]
+	}`), project)
+	if err != nil {
+		t.Fatalf("canonicalize chunk: %v", err)
+	}
+	chunkID := chunkIDFromPayload(payload)
+
+	if err := cs.WriteChunk(context.Background(), project, chunkID, "tester", "2026-04-29T10:03:00Z", payload); err != nil {
+		t.Fatalf("WriteChunk: %v", err)
+	}
+
+	mutations, _, _, err := cs.ListMutationsSince(context.Background(), 0, 100, []string{project})
+	if err != nil {
+		t.Fatalf("ListMutationsSince: %v", err)
+	}
+	foundRelation := false
+	for _, m := range mutations {
+		if m.Entity == store.SyncEntityRelation && m.EntityKey == "rel-1" {
+			foundRelation = true
+			if m.Project != project || m.Op != store.SyncOpUpsert {
+				t.Fatalf("unexpected relation mutation: %+v", m)
+			}
+		}
+	}
+	if !foundRelation {
+		t.Fatalf("expected relation materialized into cloud_mutations, got %+v", mutations)
+	}
+
+	// Replay must stay idempotent — no duplicate relation row.
+	if err := cs.WriteChunk(context.Background(), project, chunkID, "tester", "2026-04-29T10:03:00Z", payload); err != nil {
+		t.Fatalf("replay WriteChunk: %v", err)
+	}
+	after, _, _, err := cs.ListMutationsSince(context.Background(), 0, 100, []string{project})
+	if err != nil {
+		t.Fatalf("ListMutationsSince after replay: %v", err)
+	}
+	relCount := 0
+	for _, m := range after {
+		if m.Entity == store.SyncEntityRelation && m.EntityKey == "rel-1" {
+			relCount++
+		}
+	}
+	if relCount != 1 {
+		t.Fatalf("expected exactly one relation row after replay, got %d", relCount)
+	}
+}
+
+func TestWriteChunkRejectsIncompleteRelationBeforePersistence(t *testing.T) {
+	cs := openTestCloudStore(t)
+	project := "test-invalid-chunk-relation-" + strings.ReplaceAll(t.Name(), "/", "-")
+	payload := []byte(`{
+		"mutations":[
+			{"entity":"relation","entity_key":"rel-1","op":"upsert","payload":"{\"source_id\":\"obs-a\",\"target_id\":\"obs-b\",\"relation\":\"related\",\"judgment_status\":\"judged\",\"marked_by_actor\":\"agent-a\",\"marked_by_kind\":\"agent\"}"}
+		]
+	}`)
+
+	err := cs.WriteChunk(context.Background(), project, chunkIDFromPayload(payload), "tester", "2026-04-29T10:03:00Z", payload)
+	if err == nil || !strings.Contains(err.Error(), "mutations[0].payload.sync_id is required") {
+		t.Fatalf("expected missing relation sync_id error, got %v", err)
+	}
+
+	var chunks, mutations int
+	if err := cs.db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM cloud_chunks WHERE project_name = $1`, project).Scan(&chunks); err != nil {
+		t.Fatalf("count chunks: %v", err)
+	}
+	if err := cs.db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM cloud_mutations WHERE project = $1`, project).Scan(&mutations); err != nil {
+		t.Fatalf("count mutations: %v", err)
+	}
+	if chunks != 0 || mutations != 0 {
+		t.Fatalf("expected no persisted chunk or mutation after validation failure, got chunks=%d mutations=%d", chunks, mutations)
+	}
+}
+
+func TestWriteChunkMaterializesMutationsAndIsReplayIdempotent(t *testing.T) {
+	cs := openTestCloudStore(t)
+	project := "test-chunk-materialize-" + strings.ReplaceAll(time.Now().UTC().Format("20060102150405.000000000"), ".", "-")
+	payload, err := chunkcodec.CanonicalizeForProject([]byte(`{
+		"sessions":[{"id":"s-1","directory":"/tmp/s-1","started_at":"2026-04-29T10:00:00Z"}],
+		"observations":[{"sync_id":"obs-1","session_id":"s-1","type":"decision","title":"Decision","content":"Content","scope":"project","created_at":"2026-04-29T10:01:00Z","updated_at":"2026-04-29T10:01:00Z"}],
+		"prompts":[{"sync_id":"prompt-1","session_id":"s-1","content":"Prompt","created_at":"2026-04-29T10:02:00Z"}]
+	}`), project)
+	if err != nil {
+		t.Fatalf("canonicalize chunk: %v", err)
+	}
+	chunkID := chunkIDFromPayload(payload)
+
+	if err := cs.WriteChunk(context.Background(), project, chunkID, "tester", "2026-04-29T10:03:00Z", payload); err != nil {
+		t.Fatalf("WriteChunk: %v", err)
+	}
+	stored, err := cs.ReadChunk(context.Background(), project, chunkID)
+	if err != nil {
+		t.Fatalf("ReadChunk: %v", err)
+	}
+	if string(normalizeJSON(stored)) != string(normalizeJSON(payload)) {
+		t.Fatalf("stored chunk payload mismatch")
+	}
+
+	mutations, _, _, err := cs.ListMutationsSince(context.Background(), 0, 100, []string{project})
+	if err != nil {
+		t.Fatalf("ListMutationsSince: %v", err)
+	}
+	if len(mutations) != 3 {
+		t.Fatalf("expected 3 materialized mutations, got %d: %+v", len(mutations), mutations)
+	}
+	if mutations[0].Entity != store.SyncEntitySession || mutations[1].Entity != store.SyncEntityObservation || mutations[2].Entity != store.SyncEntityPrompt {
+		t.Fatalf("expected session/observation/prompt order, got %+v", mutations)
+	}
+	if mutations[1].EntityKey != "obs-1" || mutations[1].Op != store.SyncOpUpsert || mutations[1].Project != project {
+		t.Fatalf("unexpected observation mutation: %+v", mutations[1])
+	}
+
+	if err := cs.WriteChunk(context.Background(), project, chunkID, "tester", "2026-04-29T10:03:00Z", payload); err != nil {
+		t.Fatalf("replay WriteChunk: %v", err)
+	}
+	mutationsAfterReplay, _, _, err := cs.ListMutationsSince(context.Background(), 0, 100, []string{project})
+	if err != nil {
+		t.Fatalf("ListMutationsSince after replay: %v", err)
+	}
+	if len(mutationsAfterReplay) != 3 {
+		t.Fatalf("expected replay not to duplicate mutations, got %d: %+v", len(mutationsAfterReplay), mutationsAfterReplay)
+	}
+}
+
+func TestWriteChunkMaterializesCanonicalMutationOnlyUpserts(t *testing.T) {
+	cs := openTestCloudStore(t)
+	project := uniqueCloudstoreTestProject("mutation-only-upserts")
+	cleanupCloudstoreProject(t, cs, project)
+	payload, err := chunkcodec.CanonicalizeForProject([]byte(`{"mutations":[
+		{"entity":"session","entity_key":"sess-1","op":"upsert","payload":"{\"id\":\"sess-1\",\"project\":\"`+project+`\",\"directory\":\"/work\",\"started_at\":\"2026-05-04T09:00:00Z\"}"},
+		{"entity":"observation","entity_key":"obs-1","op":"upsert","payload":"{\"sync_id\":\"obs-1\",\"session_id\":\"sess-1\",\"project\":\"`+project+`\",\"type\":\"decision\",\"title\":\"Mutation only\",\"content\":\"materialized\",\"scope\":\"project\",\"created_at\":\"2026-05-04T09:01:00Z\"}"},
+		{"entity":"prompt","entity_key":"prompt-1","op":"upsert","payload":"{\"sync_id\":\"prompt-1\",\"session_id\":\"sess-1\",\"project\":\"`+project+`\",\"content\":\"mutation prompt\",\"created_at\":\"2026-05-04T09:02:00Z\"}"}
+	]}`), project)
+	if err != nil {
+		t.Fatalf("canonicalize chunk: %v", err)
+	}
+	ctx, chunkID := context.Background(), chunkIDFromPayload(payload)
+	if err := cs.WriteChunk(ctx, project, chunkID, "tester", "2026-05-04T09:03:00Z", payload); err != nil {
+		t.Fatalf("WriteChunk: %v", err)
+	}
+	mutations, _, _, err := cs.ListMutationsSince(ctx, 0, 10, []string{project})
+	if err != nil || len(mutations) != 3 {
+		t.Fatalf("expected three materialized mutations, got %+v, %v", mutations, err)
+	}
+	seen := map[string]int{}
+	for _, mutation := range mutations {
+		seen[mutation.Entity+"/"+mutation.EntityKey]++
+	}
+	for _, key := range []string{"session/sess-1", "observation/obs-1", "prompt/prompt-1"} {
+		if seen[key] != 1 {
+			t.Fatalf("expected one materialized %s, got %+v", key, seen)
+		}
+	}
+	known, err := cs.KnownSessionIDs(ctx, project)
+	if err != nil || !containsSessionID(known, "sess-1") {
+		t.Fatalf("expected indexed mutation-only session, got %+v, %v", known, err)
+	}
+	if err := cs.WriteChunk(ctx, project, chunkID, "tester", "2026-05-04T09:03:00Z", payload); err != nil {
+		t.Fatalf("replay WriteChunk: %v", err)
+	}
+	if mutations, _, _, err = cs.ListMutationsSince(ctx, 0, 10, []string{project}); err != nil || len(mutations) != 3 {
+		t.Fatalf("expected idempotent replay, got %+v, %v", mutations, err)
+	}
+}
+
+func containsSessionID(ids map[string]struct{}, id string) bool {
+	_, ok := ids[id]
+	return ok
+}
+
+func TestBackfillMutationChunksMaterializesExistingMutationRows(t *testing.T) {
+	cs := openTestCloudStore(t)
+	ctx := context.Background()
+	project := uniqueCloudstoreTestProject("mutation-backfill")
+	cleanupCloudstoreProject(t, cs, project)
+
+	insertLegacyCloudMutation(t, cs, project, store.SyncEntitySession, "sess-backfill", store.SyncOpUpsert, `{"id":"sess-backfill","directory":"/work/backfill","started_at":"2026-05-04T01:45:00Z"}`)
+	insertLegacyCloudMutation(t, cs, project, store.SyncEntityObservation, "obs-backfill", store.SyncOpUpsert, `{"sync_id":"obs-backfill","session_id":"sess-backfill","type":"decision","title":"Backfilled observation","content":"must be reconstructed from chunks","scope":"project","created_at":"2026-05-04T01:49:52Z"}`)
+
+	dryRun, err := cs.BackfillMutationChunks(ctx, project, false)
+	if err != nil {
+		t.Fatalf("BackfillMutationChunks dry-run: %v", err)
+	}
+	if dryRun.Applied || dryRun.CandidateMutations != 2 || dryRun.ChunksPlanned != 1 || dryRun.ChunksInserted != 0 {
+		t.Fatalf("unexpected dry-run report: %+v", dryRun)
+	}
+	if got := countCloudChunksForProject(t, cs, project); got != 0 {
+		t.Fatalf("dry-run must not insert chunks, got %d", got)
+	}
+
+	report, err := cs.BackfillMutationChunks(ctx, project, true)
+	if err != nil {
+		t.Fatalf("BackfillMutationChunks apply: %v", err)
+	}
+	if !report.Applied || report.CandidateMutations != 2 || report.ChunksPlanned != 1 || report.ChunksInserted != 1 {
+		t.Fatalf("unexpected apply report: %+v", report)
+	}
+
+	chunks := readCloudChunksForProject(t, cs, project)
+	if len(chunks) != 1 {
+		t.Fatalf("expected one repair chunk, got %d", len(chunks))
+	}
+	var chunk mempfzsync.ChunkData
+	if err := json.Unmarshal(chunks[0], &chunk); err != nil {
+		t.Fatalf("decode repair chunk: %v", err)
+	}
+	if len(chunk.Sessions) != 1 || chunk.Sessions[0].ID != "sess-backfill" {
+		t.Fatalf("expected session upsert in repair chunk, got %+v", chunk.Sessions)
+	}
+	if len(chunk.Observations) != 1 || chunk.Observations[0].SyncID != "obs-backfill" {
+		t.Fatalf("expected observation upsert in payload.observations after repair, got %+v", chunk.Observations)
+	}
+	if len(chunk.Mutations) != 2 {
+		t.Fatalf("expected original mutation replay entries retained, got %d", len(chunk.Mutations))
+	}
+}
+
+func TestBackfillMutationChunksIsIdempotent(t *testing.T) {
+	cs := openTestCloudStore(t)
+	ctx := context.Background()
+	project := uniqueCloudstoreTestProject("mutation-backfill-idempotent")
+	cleanupCloudstoreProject(t, cs, project)
+
+	insertLegacyCloudMutation(t, cs, project, store.SyncEntityObservation, "obs-idempotent", store.SyncOpUpsert, `{"sync_id":"obs-idempotent","session_id":"sess-idempotent","type":"decision","title":"Idempotent observation","content":"materialize once","scope":"project","created_at":"2026-05-04T01:49:52Z"}`)
+
+	first, err := cs.BackfillMutationChunks(ctx, project, true)
+	if err != nil {
+		t.Fatalf("first BackfillMutationChunks: %v", err)
+	}
+	if first.ChunksInserted != 1 {
+		t.Fatalf("expected first repair to insert one chunk, got %+v", first)
+	}
+	var progress []string
+	second, err := cs.BackfillMutationChunksWithProgress(ctx, project, true, func(phase string, rows int) {
+		progress = append(progress, fmt.Sprintf("%s/%d", phase, rows))
+	})
+	if err != nil {
+		t.Fatalf("second BackfillMutationChunks: %v", err)
+	}
+	if second.ChunksPlanned != 0 || second.ChunksInserted != 0 || second.AlreadyMaterialized != 1 {
+		t.Fatalf("expected second repair to be noop, got %+v", second)
+	}
+	if !slices.Equal(progress, []string{"chunks/1", "journal/1"}) {
+		t.Errorf("repair progress = %v, want [chunks/1 journal/1]", progress)
+	}
+	if got := countCloudChunksForProject(t, cs, project); got != 1 {
+		t.Fatalf("expected no duplicate chunks after rerun, got %d", got)
+	}
+}
+
+func TestBackfillMutationChunksSkipsInvalidLegacyMutationPayloads(t *testing.T) {
+	cs := openTestCloudStore(t)
+	ctx := context.Background()
+	project := uniqueCloudstoreTestProject("mutation-backfill-invalid")
+	cleanupCloudstoreProject(t, cs, project)
+
+	insertLegacyCloudMutation(t, cs, project, store.SyncEntitySession, "manual-save-mempfz", store.SyncOpUpsert, `{"id":"manual-save-mempfz"}`)
+	insertLegacyCloudMutation(t, cs, project, store.SyncEntityObservation, "obs-valid", store.SyncOpUpsert, `{"sync_id":"obs-valid","session_id":"sess-valid","type":"decision","title":"Valid observation","content":"materialize this one","scope":"project","created_at":"2026-05-04T01:49:52Z"}`)
+
+	report, err := cs.BackfillMutationChunks(ctx, project, true)
+	if err != nil {
+		t.Fatalf("BackfillMutationChunks must skip invalid legacy payloads instead of failing: %v", err)
+	}
+	if !report.Applied || report.CandidateMutations != 2 || report.InvalidMutations != 1 || report.ChunksPlanned != 1 || report.ChunksInserted != 1 {
+		t.Fatalf("unexpected report for invalid legacy payload skip: %+v", report)
+	}
+	chunks := readCloudChunksForProject(t, cs, project)
+	if len(chunks) != 1 {
+		t.Fatalf("expected valid mutation to still materialize into one chunk, got %d", len(chunks))
+	}
+	var chunk mempfzsync.ChunkData
+	if err := json.Unmarshal(chunks[0], &chunk); err != nil {
+		t.Fatalf("decode repair chunk: %v", err)
+	}
+	if len(chunk.Sessions) != 0 {
+		t.Fatalf("invalid legacy session without directory must not be materialized, got %+v", chunk.Sessions)
+	}
+	if len(chunk.Observations) != 1 || chunk.Observations[0].SyncID != "obs-valid" {
+		t.Fatalf("expected valid observation to materialize, got %+v", chunk.Observations)
+	}
+}
+
+func uniqueCloudstoreTestProject(prefix string) string {
+	return prefix + "-" + strings.ReplaceAll(time.Now().UTC().Format("20060102150405.000000000"), ".", "-")
+}
+
+func cleanupCloudstoreProject(t *testing.T, cs *CloudStore, project string) {
+	t.Helper()
+	t.Cleanup(func() {
+		_, _ = cs.db.ExecContext(context.Background(), `DELETE FROM cloud_chunks WHERE project_name = $1`, project)
+		_, _ = cs.db.ExecContext(context.Background(), `DELETE FROM cloud_mutations WHERE project = $1`, project)
+		_, _ = cs.db.ExecContext(context.Background(), `DELETE FROM cloud_project_sessions WHERE project_name = $1`, project)
+	})
+}
+
+func insertLegacyCloudMutation(t *testing.T, cs *CloudStore, project, entity, entityKey, op, payload string) {
+	t.Helper()
+	_, err := cs.db.ExecContext(context.Background(), `
+		INSERT INTO cloud_mutations (project, entity, entity_key, op, payload)
+		VALUES ($1, $2, $3, $4, $5)`, project, entity, entityKey, op, []byte(payload))
+	if err != nil {
+		t.Fatalf("insert legacy cloud mutation %s/%s: %v", entity, entityKey, err)
+	}
+}
+
+func countCloudChunksForProject(t *testing.T, cs *CloudStore, project string) int {
+	t.Helper()
+	var count int
+	if err := cs.db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM cloud_chunks WHERE project_name = $1`, project).Scan(&count); err != nil {
+		t.Fatalf("count cloud chunks: %v", err)
+	}
+	return count
+}
+
+func readCloudChunksForProject(t *testing.T, cs *CloudStore, project string) [][]byte {
+	t.Helper()
+	rows, err := cs.db.QueryContext(context.Background(), `SELECT payload FROM cloud_chunks WHERE project_name = $1 ORDER BY created_at ASC, chunk_id ASC`, project)
+	if err != nil {
+		t.Fatalf("query cloud chunks: %v", err)
+	}
+	defer rows.Close()
+	var chunks [][]byte
+	for rows.Next() {
+		var payload []byte
+		if err := rows.Scan(&payload); err != nil {
+			t.Fatalf("scan cloud chunk: %v", err)
+		}
+		chunks = append(chunks, payload)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate cloud chunks: %v", err)
+	}
+	return chunks
+}
+
+func parseMustChunk(t *testing.T, payload []byte) mempfzsync.ChunkData {
+	t.Helper()
+	chunk, err := parseChunkData(payload)
+	if err != nil {
+		t.Fatalf("parse chunk data: %v", err)
+	}
+	return chunk
+}
+
+func TestBuildDashboardReadModelSupportsParityQueries(t *testing.T) {
+	chunks := []dashboardChunkRow{
+		{
+			project:   "proj-a",
+			createdBy: "alan@example.com",
+			parsed: parseMustChunk(t, []byte(`{
+				"sessions":[{"id":"s-1","project":"proj-a","started_at":"2026-04-21T08:00:00Z"}],
+				"observations":[{"sync_id":"obs-1","session_id":"s-1","project":"proj-a","type":"decision","title":"Decision A","created_at":"2026-04-21T08:10:00Z"}],
+				"prompts":[{"sync_id":"prompt-1","session_id":"s-1","project":"proj-a","content":"Prompt A","created_at":"2026-04-21T08:20:00Z"}]
+			}`)),
+		},
+		{
+			project:   "proj-a",
+			createdBy: "sofia@example.com",
+			parsed: parseMustChunk(t, []byte(`{
+				"sessions":[{"id":"s-2","project":"proj-a","started_at":"2026-04-22T08:00:00Z"}],
+				"observations":[{"sync_id":"obs-2","session_id":"s-2","project":"proj-a","type":"note","title":"Note B","created_at":"2026-04-22T08:10:00Z"}]
+			}`)),
+		},
+		{
+			project:   "proj-b",
+			createdBy: "alan@example.com",
+			parsed: parseMustChunk(t, []byte(`{
+				"sessions":[{"id":"s-3","project":"proj-b","started_at":"2026-04-23T08:00:00Z"}],
+				"observations":[{"sync_id":"obs-3","session_id":"s-3","project":"proj-b","type":"decision","title":"Decision C","created_at":"2026-04-23T08:10:00Z"}],
+				"prompts":[{"sync_id":"prompt-3","session_id":"s-3","project":"proj-b","content":"Prompt C","created_at":"2026-04-23T08:20:00Z"}]
+			}`)),
+		},
+	}
+
+	model, err := buildDashboardReadModel(chunks)
+	if err != nil {
+		t.Fatalf("build dashboard read model: %v", err)
+	}
+
+	if len(model.projects) != 2 {
+		t.Fatalf("expected project metrics for two projects, got %d", len(model.projects))
+	}
+	if model.admin.Projects != 2 {
+		t.Fatalf("expected admin project count=2, got %+v", model.admin)
+	}
+
+	projDetail, ok := model.projectDetails["proj-a"]
+	if !ok {
+		t.Fatalf("expected project detail for proj-a")
+	}
+	if projDetail.Stats.Sessions != 2 || projDetail.Stats.Observations != 2 {
+		t.Fatalf("expected project detail metrics to be queryable, got %+v", projDetail.Stats)
+	}
+
+	filteredObservations := model.filterObservations("proj-a", "Decision")
+	if len(filteredObservations) != 1 || filteredObservations[0].Title != "Decision A" {
+		t.Fatalf("expected queryable browser observations filter, got %+v", filteredObservations)
+	}
+
+	contributors := model.listContributors("")
+	if len(contributors) != 2 {
+		t.Fatalf("expected contributor rows from chunk history backfill, got %d", len(contributors))
+	}
+}
+
+func TestBuildDashboardReadModelReplaysMutationsInOrder(t *testing.T) {
+	chunks := []dashboardChunkRow{
+		{
+			project:   "proj-replay",
+			createdBy: "alan@example.com",
+			createdAt: time.Date(2026, 4, 23, 10, 0, 0, 0, time.UTC),
+			parsed: parseMustChunk(t, []byte(`{
+				"mutations":[
+					{"entity":"observation","entity_key":"obs-1","op":"delete","payload":"{\"sync_id\":\"obs-1\",\"session_id\":\"s-1\",\"deleted\":true,\"hard_delete\":true}"},
+					{"entity":"prompt","entity_key":"prompt-2","op":"upsert","payload":"{\"sync_id\":\"prompt-2\",\"session_id\":\"s-1\",\"project\":\"proj-replay\",\"content\":\"Prompt persisted\",\"created_at\":\"2026-04-23T09:40:00Z\"}"}
+				]
+			}`)),
+		},
+		{
+			project:   "proj-replay",
+			createdBy: "alan@example.com",
+			createdAt: time.Date(2026, 4, 22, 10, 0, 0, 0, time.UTC),
+			parsed: parseMustChunk(t, []byte(`{
+				"mutations":[
+					{"entity":"session","entity_key":"s-1","op":"upsert","payload":"{\"id\":\"s-1\",\"project\":\"proj-replay\",\"started_at\":\"2026-04-23T09:30:00Z\"}"},
+					{"entity":"observation","entity_key":"obs-1","op":"upsert","payload":"{\"sync_id\":\"obs-1\",\"session_id\":\"s-1\",\"project\":\"proj-replay\",\"type\":\"decision\",\"title\":\"Decision final\",\"created_at\":\"2026-04-23T09:31:00Z\"}"},
+					{"entity":"prompt","entity_key":"prompt-1","op":"delete","payload":"{\"sync_id\":\"prompt-1\",\"session_id\":\"s-1\",\"deleted\":true,\"hard_delete\":true}"}
+				]
+			}`)),
+		},
+		{
+			project:   "proj-replay",
+			createdBy: "alan@example.com",
+			createdAt: time.Date(2026, 4, 21, 10, 0, 0, 0, time.UTC),
+			parsed: parseMustChunk(t, []byte(`{
+				"sessions":[{"id":"s-1","project":"proj-replay","started_at":"2026-04-23T09:00:00Z"}],
+				"observations":[{"sync_id":"obs-1","session_id":"s-1","project":"proj-replay","type":"decision","title":"Decision draft","created_at":"2026-04-23T09:10:00Z"}],
+				"prompts":[{"sync_id":"prompt-1","session_id":"s-1","project":"proj-replay","content":"Prompt removed","created_at":"2026-04-23T09:20:00Z"}]
+			}`)),
+		},
+	}
+
+	model, err := buildDashboardReadModel(chunks)
+	if err != nil {
+		t.Fatalf("build dashboard read model: %v", err)
+	}
+
+	detail := model.projectDetails["proj-replay"]
+	if detail.Stats.Chunks != 3 {
+		t.Fatalf("expected 3 chunks counted for project history, got %d", detail.Stats.Chunks)
+	}
+	if detail.Stats.Sessions != 1 {
+		t.Fatalf("expected final replayed session count=1, got %d", detail.Stats.Sessions)
+	}
+	if detail.Stats.Observations != 0 {
+		t.Fatalf("expected replayed observation delete to remove obs-1, got %d", detail.Stats.Observations)
+	}
+	if detail.Stats.Prompts != 1 {
+		t.Fatalf("expected delete-only + upsert replay to keep one prompt, got %d", detail.Stats.Prompts)
+	}
+	if len(detail.Sessions) != 1 || detail.Sessions[0].StartedAt != "2026-04-23T09:30:00Z" {
+		t.Fatalf("expected repeated session upsert to keep newest value, got %+v", detail.Sessions)
+	}
+	if len(detail.Observations) != 0 {
+		t.Fatalf("expected no observations after delete-only chunk, got %+v", detail.Observations)
+	}
+	if len(detail.Prompts) != 1 || detail.Prompts[0].Content != "Prompt persisted" {
+		t.Fatalf("expected prompt-2 to remain after replay, got %+v", detail.Prompts)
+	}
+
+	if got := model.filterObservations("proj-replay", ""); len(got) != 0 {
+		t.Fatalf("expected browser observations to reflect replay deletes, got %+v", got)
+	}
+	if got := model.filterPrompts("proj-replay", "persisted"); len(got) != 1 || got[0].Content != "Prompt persisted" {
+		t.Fatalf("expected browser prompts query to use replayed current state, got %+v", got)
+	}
+}
+
+func TestBuildDashboardReadModelProjectDetailContributorChunksAreProjectScoped(t *testing.T) {
+	chunks := []dashboardChunkRow{
+		{
+			project:   "proj-a",
+			createdBy: "alan@example.com",
+			createdAt: time.Date(2026, 4, 21, 8, 0, 0, 0, time.UTC),
+			parsed:    mempfzsync.ChunkData{Mutations: []store.SyncMutation{{Entity: store.SyncEntitySession, EntityKey: "s-a1", Op: store.SyncOpUpsert, Payload: `{"id":"s-a1","project":"proj-a","started_at":"2026-04-21T08:00:00Z"}`}}},
+		},
+		{
+			project:   "proj-a",
+			createdBy: "alan@example.com",
+			createdAt: time.Date(2026, 4, 21, 9, 0, 0, 0, time.UTC),
+			parsed:    mempfzsync.ChunkData{Mutations: []store.SyncMutation{{Entity: store.SyncEntityObservation, EntityKey: "obs-a", Op: store.SyncOpUpsert, Payload: `{"sync_id":"obs-a","session_id":"s-a1","project":"proj-a","type":"decision","title":"A","created_at":"2026-04-21T09:00:00Z"}`}}},
+		},
+		{
+			project:   "proj-b",
+			createdBy: "alan@example.com",
+			createdAt: time.Date(2026, 4, 22, 8, 0, 0, 0, time.UTC),
+			parsed:    mempfzsync.ChunkData{Mutations: []store.SyncMutation{{Entity: store.SyncEntitySession, EntityKey: "s-b1", Op: store.SyncOpUpsert, Payload: `{"id":"s-b1","project":"proj-b","started_at":"2026-04-22T08:00:00Z"}`}}},
+		},
+	}
+
+	model, err := buildDashboardReadModel(chunks)
+	if err != nil {
+		t.Fatalf("build dashboard read model: %v", err)
+	}
+	detail, ok := model.projectDetails["proj-a"]
+	if !ok {
+		t.Fatalf("expected detail for proj-a")
+	}
+	if len(detail.Contributors) != 1 {
+		t.Fatalf("expected one contributor for proj-a, got %+v", detail.Contributors)
+	}
+	if detail.Contributors[0].Chunks != 2 {
+		t.Fatalf("expected contributor chunk count scoped to proj-a=2, got %+v", detail.Contributors[0])
+	}
+
+	contributors := model.listContributors("alan")
+	if len(contributors) != 1 || contributors[0].Chunks != 3 {
+		t.Fatalf("expected global contributor list to keep global chunk count=3, got %+v", contributors)
+	}
+}
+
+func TestBuildDashboardReadModelUsesStableChunkIDOrderForEqualTimestamps(t *testing.T) {
+	timestamp := time.Date(2026, 4, 23, 10, 0, 0, 0, time.UTC)
+	base := []dashboardChunkRow{
+		{
+			chunkID:   "b-chunk",
+			project:   "proj-stable",
+			createdBy: "alan@example.com",
+			createdAt: timestamp,
+			parsed:    mempfzsync.ChunkData{Mutations: []store.SyncMutation{{Entity: store.SyncEntityObservation, EntityKey: "obs-1", Op: store.SyncOpUpsert, Payload: `{"sync_id":"obs-1","session_id":"s-1","project":"proj-stable","type":"decision","title":"newer","created_at":"2026-04-23T10:00:00Z"}`}}},
+		},
+		{
+			chunkID:   "a-chunk",
+			project:   "proj-stable",
+			createdBy: "alan@example.com",
+			createdAt: timestamp,
+			parsed:    mempfzsync.ChunkData{Mutations: []store.SyncMutation{{Entity: store.SyncEntityObservation, EntityKey: "obs-1", Op: store.SyncOpUpsert, Payload: `{"sync_id":"obs-1","session_id":"s-1","project":"proj-stable","type":"decision","title":"older","created_at":"2026-04-23T09:59:00Z"}`}}},
+		},
+	}
+
+	model, err := buildDashboardReadModel(base)
+	if err != nil {
+		t.Fatalf("build dashboard read model: %v", err)
+	}
+	rows := model.filterObservations("proj-stable", "")
+	if len(rows) != 1 || rows[0].Title != "newer" {
+		t.Fatalf("expected deterministic replay winner from chunk-id ordering, got %+v", rows)
+	}
+
+	reversed := []dashboardChunkRow{base[1], base[0]}
+	modelReversed, err := buildDashboardReadModel(reversed)
+	if err != nil {
+		t.Fatalf("build dashboard read model reversed: %v", err)
+	}
+	rowsReversed := modelReversed.filterObservations("proj-stable", "")
+	if len(rowsReversed) != 1 || rowsReversed[0].Title != "newer" {
+		t.Fatalf("expected stable replay regardless input order, got %+v", rowsReversed)
+	}
+}
+
+func TestBuildDashboardReadModelRemovesSessionOnUpsertTombstone(t *testing.T) {
+	chunks := []dashboardChunkRow{
+		{
+			project:   "proj-tombstone",
+			createdBy: "alan@example.com",
+			createdAt: time.Date(2026, 4, 25, 9, 0, 0, 0, time.UTC),
+			parsed: mempfzsync.ChunkData{Mutations: []store.SyncMutation{{
+				Entity:    store.SyncEntitySession,
+				EntityKey: "s-tomb",
+				Op:        store.SyncOpUpsert,
+				Payload:   `{"id":"s-tomb","project":"proj-tombstone","started_at":"2026-04-25T09:00:00Z"}`,
+			}}},
+		},
+		{
+			project:   "proj-tombstone",
+			createdBy: "alan@example.com",
+			createdAt: time.Date(2026, 4, 25, 10, 0, 0, 0, time.UTC),
+			parsed: mempfzsync.ChunkData{Mutations: []store.SyncMutation{{
+				Entity:    store.SyncEntitySession,
+				EntityKey: "s-tomb",
+				Op:        store.SyncOpUpsert,
+				Payload:   `{"id":"s-tomb","project":"proj-tombstone","deleted_at":"2026-04-25T10:00:00Z"}`,
+			}}},
+		},
+	}
+
+	model, err := buildDashboardReadModel(chunks)
+	if err != nil {
+		t.Fatalf("build dashboard read model: %v", err)
+	}
+
+	detail := model.projectDetails["proj-tombstone"]
+	if len(detail.Sessions) != 0 {
+		t.Fatalf("expected upsert tombstone to remove session from detail list, got %+v", detail.Sessions)
+	}
+	if detail.Stats.Sessions != 0 {
+		t.Fatalf("expected upsert tombstone to remove session from stats, got %d", detail.Stats.Sessions)
+	}
+	if got := model.filterSessions("proj-tombstone", ""); len(got) != 0 {
+		t.Fatalf("expected browser sessions to omit tombstoned session, got %+v", got)
+	}
+}
+
+func TestBuildDashboardReadModelFailsOnMalformedMutationPayload(t *testing.T) {
+	_, err := buildDashboardReadModel([]dashboardChunkRow{{
+		chunkID:   "bad-chunk",
+		project:   "proj-bad",
+		createdBy: "alan@example.com",
+		createdAt: time.Date(2026, 4, 23, 10, 0, 0, 0, time.UTC),
+		parsed:    mempfzsync.ChunkData{Mutations: []store.SyncMutation{{Entity: store.SyncEntityObservation, EntityKey: "obs-1", Op: store.SyncOpUpsert, Payload: `{"sync_id":`}}},
+	}})
+	if err == nil {
+		t.Fatal("expected malformed mutation payload to fail read-model replay")
+	}
+	if !strings.Contains(err.Error(), "invalid dashboard mutation payload") {
+		t.Fatalf("expected malformed payload error context, got %v", err)
+	}
+}
+
+func TestDashboardReadModelScopedFiltersAllowlistAcrossSurfaces(t *testing.T) {
+	model, err := buildDashboardReadModel([]dashboardChunkRow{
+		{
+			chunkID:   "a1",
+			project:   "proj-a",
+			createdBy: "alan@example.com",
+			createdAt: time.Date(2026, 4, 21, 8, 0, 0, 0, time.UTC),
+			parsed:    parseMustChunk(t, []byte(`{"sessions":[{"id":"s-a","project":"proj-a","started_at":"2026-04-21T08:00:00Z"}]}`)),
+		},
+		{
+			chunkID:   "b1",
+			project:   "proj-b",
+			createdBy: "sofia@example.com",
+			createdAt: time.Date(2026, 4, 22, 8, 0, 0, 0, time.UTC),
+			parsed:    parseMustChunk(t, []byte(`{"sessions":[{"id":"s-b","project":"proj-b","started_at":"2026-04-22T08:00:00Z"}],"observations":[{"sync_id":"obs-b","session_id":"s-b","project":"proj-b","type":"decision","title":"B","created_at":"2026-04-22T08:10:00Z"}]}`)),
+		},
+	})
+	if err != nil {
+		t.Fatalf("build dashboard read model: %v", err)
+	}
+
+	scoped := model.scoped(map[string]struct{}{"proj-a": {}})
+	if len(scoped.projects) != 1 || scoped.projects[0].Project != "proj-a" {
+		t.Fatalf("expected projects surface scoped to allowlist, got %+v", scoped.projects)
+	}
+	if _, ok := scoped.projectDetails["proj-b"]; ok {
+		t.Fatalf("expected project detail scope to remove proj-b, got %+v", scoped.projectDetails["proj-b"])
+	}
+	if rows := scoped.filterSessions("", ""); len(rows) != 1 || rows[0].Project != "proj-a" {
+		t.Fatalf("expected browser sessions scoped to allowlist, got %+v", rows)
+	}
+	contributors := scoped.listContributors("")
+	if len(contributors) != 1 || contributors[0].CreatedBy != "alan@example.com" {
+		t.Fatalf("expected contributors scoped to allowlist projects, got %+v", contributors)
+	}
+	if scoped.admin.Projects != 1 || scoped.admin.Contributors != 1 || scoped.admin.Chunks != 1 {
+		t.Fatalf("expected admin overview scoped to allowlist, got %+v", scoped.admin)
+	}
+}
+
+func TestDashboardQuerySurfacesReuseCachedReadModelUntilInvalidated(t *testing.T) {
+	loadCalls := 0
+	cs := &CloudStore{}
+	cs.dashboardReadModelLoad = func(context.Context) (dashboardReadModel, error) {
+		loadCalls++
+		return dashboardReadModel{
+			projects:     []DashboardProjectRow{{Project: "proj-a", Chunks: 1, Sessions: 1, Observations: 1, Prompts: 1}},
+			contributors: []DashboardContributorRow{{CreatedBy: "alan@example.com", Chunks: 1, Projects: 1}},
+			projectDetails: map[string]DashboardProjectDetail{
+				"proj-a": {
+					Project:      "proj-a",
+					Stats:        DashboardProjectRow{Project: "proj-a", Chunks: 1, Sessions: 1, Observations: 1, Prompts: 1},
+					Contributors: []DashboardContributorRow{{CreatedBy: "alan@example.com", Chunks: 1, Projects: 1}},
+					Sessions:     []DashboardSessionRow{{Project: "proj-a", SessionID: "s-1", StartedAt: "2026-04-22T10:00:00Z"}},
+					Observations: []DashboardObservationRow{{Project: "proj-a", SessionID: "s-1", Type: "decision", Title: "Decision A", CreatedAt: "2026-04-22T10:10:00Z"}},
+					Prompts:      []DashboardPromptRow{{Project: "proj-a", SessionID: "s-1", Content: "Prompt A", CreatedAt: "2026-04-22T10:20:00Z"}},
+				},
+			},
+			admin: DashboardAdminOverview{Projects: 1, Contributors: 1, Chunks: 1},
+		}, nil
+	}
+
+	if rows, err := cs.ListProjects(""); err != nil || len(rows) != 1 {
+		t.Fatalf("expected projects from cached model, rows=%+v err=%v", rows, err)
+	}
+	if rows, err := cs.ListContributors("alan"); err != nil || len(rows) != 1 {
+		t.Fatalf("expected contributors from cached model, rows=%+v err=%v", rows, err)
+	}
+	if detail, err := cs.ProjectDetail("proj-a"); err != nil || detail.Project != "proj-a" {
+		t.Fatalf("expected project detail from cached model, detail=%+v err=%v", detail, err)
+	}
+	if rows, err := cs.ListRecentSessions("proj-a", "", 10); err != nil || len(rows) != 1 {
+		t.Fatalf("expected sessions from cached model, rows=%+v err=%v", rows, err)
+	}
+	if rows, err := cs.ListRecentObservations("proj-a", "", 10); err != nil || len(rows) != 1 {
+		t.Fatalf("expected observations from cached model, rows=%+v err=%v", rows, err)
+	}
+	if rows, err := cs.ListRecentPrompts("proj-a", "", 10); err != nil || len(rows) != 1 {
+		t.Fatalf("expected prompts from cached model, rows=%+v err=%v", rows, err)
+	}
+	if overview, err := cs.AdminOverview(); err != nil || overview.Projects != 1 {
+		t.Fatalf("expected admin overview from cached model, overview=%+v err=%v", overview, err)
+	}
+
+	if loadCalls != 1 {
+		t.Fatalf("expected one read-model load across all dashboard queries, got %d", loadCalls)
+	}
+
+	cs.invalidateDashboardReadModel()
+	if _, err := cs.ListProjects(""); err != nil {
+		t.Fatalf("expected projects query after explicit invalidation, got %v", err)
+	}
+	if loadCalls != 2 {
+		t.Fatalf("expected cache invalidation to force one reload, got %d", loadCalls)
+	}
+}
+
+func TestSetDashboardAllowedProjectsInvalidatesCachedReadModel(t *testing.T) {
+	loadCalls := 0
+	cs := &CloudStore{}
+	cs.dashboardReadModelLoad = func(context.Context) (dashboardReadModel, error) {
+		loadCalls++
+		return dashboardReadModel{}, nil
+	}
+
+	if _, err := cs.ListProjects(""); err != nil {
+		t.Fatalf("expected initial list projects call to succeed, got %v", err)
+	}
+	if loadCalls != 1 {
+		t.Fatalf("expected initial load count=1, got %d", loadCalls)
+	}
+
+	cs.SetDashboardAllowedProjects([]string{"proj-a"})
+	if _, err := cs.ListProjects(""); err != nil {
+		t.Fatalf("expected list projects after allowlist update to succeed, got %v", err)
+	}
+	if loadCalls != 2 {
+		t.Fatalf("expected allowlist update to invalidate read-model cache, got load count %d", loadCalls)
+	}
+}

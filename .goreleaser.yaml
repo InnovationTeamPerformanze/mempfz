@@ -1,0 +1,105 @@
+version: 2
+
+project_name: mempfz
+
+release:
+  prerelease: auto
+  github:
+    owner: InnovationTeamPerformanze
+    name: mempfz
+
+builds:
+  - id: mempfz
+    main: ./cmd/mempfz
+    binary: mempfz
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+    hooks:
+      post:
+        - cmd: sh -c 'if [ "{{ .Os }}" = "darwin" ] && command -v codesign >/dev/null 2>&1; then codesign --force --sign - "{{ .Path }}"; fi'
+
+archives:
+  - id: mempfz
+    ids:
+      - mempfz
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - NOTICE
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-snapshot"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^ci:"
+
+dockers:
+  - id: mempfz-amd64
+    ids:
+      - mempfz
+    goos: linux
+    goarch: amd64
+    use: buildx
+    dockerfile: deploy/Dockerfile.release
+    image_templates:
+      - "ghcr.io/innovationteamperformanze/mempfz:{{ .Version }}-amd64"
+    build_flag_templates:
+      - "--platform=linux/amd64"
+    extra_files:
+      - LICENSE
+      - NOTICE
+      - install/install.sh
+      - install/install.ps1
+  - id: mempfz-arm64
+    ids:
+      - mempfz
+    goos: linux
+    goarch: arm64
+    use: buildx
+    dockerfile: deploy/Dockerfile.release
+    image_templates:
+      - "ghcr.io/innovationteamperformanze/mempfz:{{ .Version }}-arm64"
+    build_flag_templates:
+      - "--platform=linux/arm64"
+    extra_files:
+      - LICENSE
+      - NOTICE
+      - install/install.sh
+      - install/install.ps1
+
+docker_manifests:
+  - name_template: "ghcr.io/innovationteamperformanze/mempfz:{{ .Version }}"
+    image_templates:
+      - "ghcr.io/innovationteamperformanze/mempfz:{{ .Version }}-amd64"
+      - "ghcr.io/innovationteamperformanze/mempfz:{{ .Version }}-arm64"
+  - name_template: "ghcr.io/innovationteamperformanze/mempfz:latest"
+    skip_push: auto
+    image_templates:
+      - "ghcr.io/innovationteamperformanze/mempfz:{{ .Version }}-amd64"
+      - "ghcr.io/innovationteamperformanze/mempfz:{{ .Version }}-arm64"
