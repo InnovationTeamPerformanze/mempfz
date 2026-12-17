@@ -1,0 +1,123 @@
+name: MemPFZ CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Go Test & Templ
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: mempfz_app
+          POSTGRES_PASSWORD: mempfz_ci_password
+          POSTGRES_DB: mempfz_cloud
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      MEMPFZ_TEST_DATABASE_URL: postgres://mempfz_app:mempfz_ci_password@127.0.0.1:5432/mempfz_cloud?sslmode=disable
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify templ generation
+        run: |
+          if [ -d ./internal/cloud/dashboard ]; then
+            go tool templ generate -path ./internal/cloud/dashboard
+          fi
+
+      - name: Run Go tests
+        run: go test -race -timeout=20m ./...
+
+  build-and-brand-guard:
+    name: Build & Brand Guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Generate templ templates
+        run: |
+          if [ -d ./internal/cloud/dashboard ]; then
+            go tool templ generate -path ./internal/cloud/dashboard
+          fi
+
+      - name: Build host binary
+        run: |
+          mkdir -p dist
+          go build -trimpath -o dist/mempfz ./cmd/mempfz
+
+      - name: Cross-compile release binaries
+        run: |
+          mkdir -p dist
+          for target in \
+            "linux amd64" \
+            "linux arm64" \
+            "darwin amd64" \
+            "darwin arm64" \
+            "windows amd64" \
+            "windows arm64"; do
+            set -- $target
+            os=$1
+            arch=$2
+            ext=""
+            if [ "$os" = "windows" ]; then
+              ext=".exe"
+            fi
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
+              go build -trimpath -o "dist/mempfz-${os}-${arch}${ext}" ./cmd/mempfz
+          done
+
+      - name: Run brand guard (tree, binaries, CLI help, MCP)
+        run: |
+          chmod +x scripts/check-brand.sh
+          scripts/check-brand.sh --self-test
+          scripts/check-brand.sh --tree . --bin dist/mempfz \
+            dist/mempfz-linux-amd64 \
+            dist/mempfz-linux-arm64 \
+            dist/mempfz-darwin-amd64 \
+            dist/mempfz-darwin-arm64 \
+            dist/mempfz-windows-amd64.exe \
+            dist/mempfz-windows-arm64.exe
+
+      - name: Docker build and brand check
+        if: ${{ hashFiles('Dockerfile') != '' }}
+        run: |
+          if command -v docker >/dev/null 2>&1; then
+            docker build -t mempfz:ci-check .
+            IMAGE=mempfz:ci-check scripts/check-brand.sh --tree . --image mempfz:ci-check
+          fi
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mempfz-binaries
+          path: dist/mempfz*
+          if-no-files-found: error

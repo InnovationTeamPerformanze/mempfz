@@ -1,0 +1,29 @@
+{
+  "name": "mempfz-brain",
+  "version": "1.0.0",
+  "description": "Obsidian plugin to sync MemPFZ persistent memory into your vault",
+  "main": "main.js",
+  "private": true,
+  "files": [
+    "main.js",
+    "manifest.json",
+    "README.md"
+  ],
+  "scripts": {
+    "preinstall": "npx lockfile-lint --path package-lock.json --type npm --allowed-hosts npm --validate-https --validate-integrity",
+    "build": "node esbuild.config.mjs",
+    "typecheck": "tsc --noEmit",
+    "dev": "node esbuild.config.mjs --watch",
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": ["obsidian-plugin", "mempfz", "memory", "ai"],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "builtin-modules": "^5.4.0",
+    "esbuild": "^0.28.2",
+    "lockfile-lint": "^4.14.1",
+    "obsidian": "^1.16.0",
+    "typescript": "^5.0.0"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "mempfz",
+  "description": "Persistent memory for AI coding agents. Survives across sessions and compactions.",
+  "version": "0.1.29",
+  "author": {
+    "name": "MemPFZ Programming"
+  },
+  "homepage": "https://github.com/InnovationTeamPerformanze/mempfz",
+  "repository": "https://github.com/InnovationTeamPerformanze/mempfz",
+  "license": "MIT"
+}

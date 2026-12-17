@@ -1,0 +1,62 @@
+# MemPFZ cloud: Postgres 16 + servidor. Despliegue de referencia (Easypanel es la vía principal).
+# Uso:
+#   1. Crea un archivo .env junto a este compose con las variables de abajo (sin commitearlo).
+#   2. docker compose up -d postgres
+#   3. Ejecuta deploy/sql/harden.sql (ver deploy/easypanel/README.md) ANTES de levantar mempfz-cloud.
+#   4. docker compose up -d mempfz-cloud
+# Variables obligatorias en .env:
+#   POSTGRES_ADMIN_PASSWORD, MEMPFZ_APP_PASSWORD (url-encoded), MEMPFZ_JWT_SECRET,
+#   MEMPFZ_CLOUD_TOKEN_PEPPER, MEMPFZ_CLOUD_TOKEN, MEMPFZ_CLOUD_ADMIN
+# Opcional: MEMPFZ_VERSION (por defecto 0.1.0). Nunca uses latest.
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: mempfz_cloud
+      POSTGRES_USER: pgadmin
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?define POSTGRES_ADMIN_PASSWORD}
+    volumes:
+      - mempfz-pgdata:/var/lib/postgresql/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pgadmin -d mempfz_cloud"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  mempfz-cloud:
+    image: ghcr.io/innovationteamperformanze/mempfz:${MEMPFZ_VERSION:-0.1.0}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      MEMPFZ_DATABASE_URL: postgres://mempfz_app:${MEMPFZ_APP_PASSWORD:?define MEMPFZ_APP_PASSWORD}@postgres:5432/mempfz_cloud?sslmode=disable
+      MEMPFZ_JWT_SECRET: ${MEMPFZ_JWT_SECRET:?define MEMPFZ_JWT_SECRET}
+      MEMPFZ_CLOUD_TOKEN_PEPPER: ${MEMPFZ_CLOUD_TOKEN_PEPPER:?define MEMPFZ_CLOUD_TOKEN_PEPPER}
+      MEMPFZ_CLOUD_TOKEN: ${MEMPFZ_CLOUD_TOKEN:?define MEMPFZ_CLOUD_TOKEN}
+      MEMPFZ_CLOUD_ADMIN: ${MEMPFZ_CLOUD_ADMIN:?define MEMPFZ_CLOUD_ADMIN}
+      MEMPFZ_CLOUD_ALLOWED_PROJECTS: "*"
+      MEMPFZ_CLOUD_HOST: 0.0.0.0
+      MEMPFZ_PORT: "18080"
+    networks:
+      - internal
+      - edge
+    # Publica el puerto solo detrás de un proxy HTTPS (Caddy, Traefik, Easypanel). Ejemplo local:
+    # ports: ["127.0.0.1:18080:18080"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:18080/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+networks:
+  internal:
+    internal: true
+  edge: {}
+
+volumes:
+  mempfz-pgdata: {}
